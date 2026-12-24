@@ -61,14 +61,18 @@ pub enum ChallengeAdmission {
     DuplicateInFlight,
 }
 
-enum CachedChallenge {
-    InFlight {
-        difficulty: u64,
-    },
-    Solved {
-        hash_bits: u64,
-        solution: ChallengeSolution,
-    },
+struct CacheEntry {
+    /// Active in-flight difficulties for `(conn_id, seed)`, ordered by admission (strictly
+    /// increasing on difficulty upgrades so `last()` is the highest active difficulty).
+    in_flight: Vec<u64>,
+    /// Best verified solution cached for this `(conn_id, seed)`, if any.
+    solved: Option<(u64, ChallengeSolution)>,
+}
+
+impl CacheEntry {
+    fn max_in_flight(&self) -> Option<u64> {
+        self.in_flight.iter().copied().max()
+    }
 }
 
 fn solution_leading_zero_bits(sol: &ChallengeSolution) -> u64 {
@@ -84,9 +88,25 @@ fn solution_leading_zero_bits(sol: &ChallengeSolution) -> u64 {
 #[derive(Default)]
 struct GuardState {
     lru_order: VecDeque<(u64, Vec<u8>)>,
-    lru_cache: HashMap<(u64, Vec<u8>), CachedChallenge>,
+    lru_cache: HashMap<(u64, Vec<u8>), CacheEntry>,
     conn_timestamps: HashMap<u64, VecDeque<Instant>>,
     conn_queued: HashMap<u64, usize>,
+}
+
+impl GuardState {
+    fn prune_stale_connections(&mut self, now: Instant) {
+        self.conn_timestamps.retain(|_, ts_q| {
+            while let Some(&front) = ts_q.front() {
+                if now.saturating_duration_since(front) > RATE_WINDOW {
+                    ts_q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !ts_q.is_empty()
+        });
+        self.conn_queued.retain(|_, q| *q > 0);
+    }
 }
 
 /// Deduplication LRU (`256`) and per-connection rate/depth guard (`4` queued, `30/60s`).
@@ -114,24 +134,21 @@ impl ChallengeGuard {
         }
 
         let mut g = self.inner.lock().expect("ChallengeGuard lock");
+        let now = Instant::now();
+        g.prune_stale_connections(now);
         let key = (conn_id, task.seed_bytes.clone());
 
         if let Some(existing) = g.lru_cache.get(&key) {
-            match existing {
-                CachedChallenge::Solved {
-                    hash_bits,
-                    solution,
-                } if *hash_bits >= task.difficulty => {
+            if let Some((hash_bits, solution)) = &existing.solved {
+                if *hash_bits >= task.difficulty {
                     let mut cached = solution.clone();
                     cached.challenge_id = task.challenge_id;
                     return Ok(ChallengeAdmission::Cached(cached));
                 }
-                CachedChallenge::InFlight { difficulty } if *difficulty >= task.difficulty => {
+            }
+            if let Some(in_flight_diff) = existing.max_in_flight() {
+                if in_flight_diff >= task.difficulty {
                     return Ok(ChallengeAdmission::DuplicateInFlight);
-                }
-                CachedChallenge::Solved { .. } | CachedChallenge::InFlight { .. } => {
-                    // Existing cached/in-flight entry does not satisfy the higher requested
-                    // difficulty: prune stale LRU ordering before admitting a fresh solve.
                 }
             }
         }
@@ -143,15 +160,7 @@ impl ChallengeGuard {
         }
 
         // Enforce per-connection rolling rate limit (`30 / 60 s`).
-        let now = Instant::now();
         let ts_q = g.conn_timestamps.entry(conn_id).or_default();
-        while let Some(&front) = ts_q.front() {
-            if now.saturating_duration_since(front) > RATE_WINDOW {
-                ts_q.pop_front();
-            } else {
-                break;
-            }
-        }
         if ts_q.len() >= CHALLENGE_RATE_LIMIT_PER_MIN {
             return Err(ChallengeError::RateLimited);
         }
@@ -159,7 +168,15 @@ impl ChallengeGuard {
         *g.conn_queued.entry(conn_id).or_insert(0) += 1;
 
         // Deduplicate any prior LRU slot for `key` (e.g. upgrading to higher difficulty) and
-        // insert into the 256-entry LRU as in-flight.
+        // preserve any concurrent lower-difficulty in-flight entries so cancelling the older
+        // solve cannot wipe out the newly admitted upgrade.
+        let mut prior_in_flight = g
+            .lru_cache
+            .remove(&key)
+            .map(|e| e.in_flight)
+            .unwrap_or_default();
+        prior_in_flight.push(task.difficulty);
+
         g.lru_order.retain(|k| k != &key);
         while g.lru_order.len() >= CHALLENGE_LRU_CAP {
             if let Some(evicted) = g.lru_order.pop_front() {
@@ -169,8 +186,9 @@ impl ChallengeGuard {
         g.lru_order.push_back(key.clone());
         g.lru_cache.insert(
             key,
-            CachedChallenge::InFlight {
-                difficulty: task.difficulty,
+            CacheEntry {
+                in_flight: prior_in_flight,
+                solved: None,
             },
         );
 
@@ -179,33 +197,91 @@ impl ChallengeGuard {
 
     /// Marks an admitted challenge complete, caching `solution` if solved and decrementing queue depth.
     pub fn finish(&self, conn_id: u64, seed_bytes: &[u8], solution: Option<ChallengeSolution>) {
+        self.finish_inner(conn_id, seed_bytes, None, solution);
+    }
+
+    /// Marks an admitted challenge with explicit `difficulty` complete, removing that exact
+    /// difficulty from the in-flight set even when difficulty upgrades complete out of order.
+    pub fn finish_with_difficulty(
+        &self,
+        conn_id: u64,
+        seed_bytes: &[u8],
+        difficulty: u64,
+        solution: Option<ChallengeSolution>,
+    ) {
+        self.finish_inner(conn_id, seed_bytes, Some(difficulty), solution);
+    }
+
+    /// Explicitly drops all per-connection tracking maps when a connection closes.
+    pub fn remove_connection(&self, conn_id: u64) {
+        let mut g = self.inner.lock().expect("ChallengeGuard lock");
+        g.conn_queued.remove(&conn_id);
+        g.conn_timestamps.remove(&conn_id);
+        g.lru_order.retain(|(cid, _)| *cid != conn_id);
+        g.lru_cache.retain(|(cid, _), _| *cid != conn_id);
+    }
+
+    fn finish_inner(
+        &self,
+        conn_id: u64,
+        seed_bytes: &[u8],
+        difficulty_hint: Option<u64>,
+        solution: Option<ChallengeSolution>,
+    ) {
         let mut g = self.inner.lock().expect("ChallengeGuard lock");
         if let Some(q) = g.conn_queued.get_mut(&conn_id) {
             *q = q.saturating_sub(1);
-        }
-        let key = (conn_id, seed_bytes.to_vec());
-        if let Some(sol) = solution {
-            let hash_bits = solution_leading_zero_bits(&sol);
-            let should_store = match g.lru_cache.get(&key) {
-                Some(CachedChallenge::InFlight { difficulty }) => hash_bits >= *difficulty,
-                Some(CachedChallenge::Solved {
-                    hash_bits: prev_bits,
-                    ..
-                }) => hash_bits >= *prev_bits,
-                None => false,
-            };
-            if should_store {
-                g.lru_cache.insert(
-                    key,
-                    CachedChallenge::Solved {
-                        hash_bits,
-                        solution: sol,
-                    },
-                );
+            if *q == 0 {
+                g.conn_queued.remove(&conn_id);
             }
-        } else {
-            // Cancelled or failed -> remove from both cache and LRU queue so future retries
-            // never leave duplicate `lru_order` entries.
+        }
+        let now = Instant::now();
+        g.prune_stale_connections(now);
+
+        let key = (conn_id, seed_bytes.to_vec());
+        let mut remove_entry = false;
+        if let Some(entry) = g.lru_cache.get_mut(&key) {
+            if let Some(sol) = solution {
+                let hash_bits = solution_leading_zero_bits(&sol);
+                let removed_idx = if let Some(d) = difficulty_hint {
+                    entry.in_flight.iter().position(|&x| x == d)
+                } else {
+                    // Prefer the highest in-flight difficulty satisfied by `hash_bits`, else oldest.
+                    entry
+                        .in_flight
+                        .iter()
+                        .rposition(|&x| hash_bits >= x)
+                        .or_else(|| (!entry.in_flight.is_empty()).then_some(0))
+                };
+                let matched_diff = removed_idx.map(|i| entry.in_flight.remove(i));
+                let satisfies = matched_diff.is_none_or(|d| hash_bits >= d);
+                let better_than_prev = entry
+                    .solved
+                    .as_ref()
+                    .is_none_or(|(prev_bits, _)| hash_bits >= *prev_bits);
+                if satisfies && better_than_prev {
+                    entry.solved = Some((hash_bits, sol));
+                }
+                if entry.in_flight.is_empty() && entry.solved.is_none() {
+                    remove_entry = true;
+                }
+            } else {
+                // Cancelled or failed: remove only this attempt's in-flight slot so a concurrent
+                // higher-difficulty upgrade on the same seed stays tracked.
+                if let Some(d) = difficulty_hint {
+                    if let Some(pos) = entry.in_flight.iter().position(|&x| x == d) {
+                        entry.in_flight.remove(pos);
+                    }
+                } else if !entry.in_flight.is_empty() {
+                    entry.in_flight.remove(0);
+                }
+                if entry.in_flight.is_empty() && entry.solved.is_none() {
+                    remove_entry = true;
+                }
+            }
+        }
+
+        if remove_entry {
             g.lru_cache.remove(&key);
             g.lru_order.retain(|k| k != &key);
         }
@@ -449,9 +525,18 @@ impl GpuChallengeRunner {
                 }));
             }
 
-            nonce_start = nonce_start.wrapping_add(nonces_per_batch);
+            let Some(next_start) = next_nonce_batch_start(nonce_start, nonces_per_batch) else {
+                // Entire 64-bit nonce space exhausted without finding a match (possible at diff 64).
+                return Ok(None);
+            };
+            nonce_start = next_start;
         }
     }
+}
+
+#[inline]
+const fn next_nonce_batch_start(nonce_start: u64, nonces_per_batch: u64) -> Option<u64> {
+    nonce_start.checked_add(nonces_per_batch)
 }
 
 #[cfg(test)]
@@ -508,6 +593,75 @@ mod tests {
             assert!(!g.lru_order.iter().any(|k| k == &(1, seed.to_vec())));
             assert!(!g.lru_cache.contains_key(&(1, seed.to_vec())));
         }
+    }
+
+    #[test]
+    fn challenge_guard_prunes_conn_maps_and_handles_upgrade_cancel_race() {
+        let guard = ChallengeGuard::new();
+        let seed = b"upgrade-race-seed";
+
+        // Admit diff=8, then concurrent upgrade diff=16 on same seed.
+        assert_eq!(
+            guard.admit(7, &make_task(1, seed, 8)).unwrap(),
+            ChallengeAdmission::Solve
+        );
+        assert_eq!(
+            guard.admit(7, &make_task(2, seed, 16)).unwrap(),
+            ChallengeAdmission::Solve
+        );
+
+        // Older diff=8 attempt cancels -> must NOT evict active diff=16 in-flight entry!
+        guard.finish(7, seed, None);
+        assert_eq!(
+            guard.admit(7, &make_task(3, seed, 16)).unwrap(),
+            ChallengeAdmission::DuplicateInFlight
+        );
+
+        // Diff=16 finishes with a 16-bit solution -> cached properly and conn_queued pruned!
+        let mut hash_16 = [0xFFu8; 32];
+        hash_16[0] = 0x00;
+        hash_16[1] = 0x00;
+        let sol_16 = ChallengeSolution {
+            challenge_id: 2,
+            seed_hex: hex::encode(seed),
+            nonce: 99,
+            hash_hex: hex::encode(hash_16),
+        };
+        guard.finish(7, seed, Some(sol_16));
+
+        match guard.admit(7, &make_task(4, seed, 16)).unwrap() {
+            ChallengeAdmission::Cached(c) => {
+                assert_eq!(c.challenge_id, 4);
+                assert_eq!(c.nonce, 99);
+            }
+            other => panic!("expected Cached(sol_16) after upgrade finish, got {other:?}"),
+        }
+
+        {
+            let g = guard.inner.lock().unwrap();
+            assert!(
+                !g.conn_queued.contains_key(&7),
+                "conn_queued entry must be pruned once queue depth returns to 0"
+            );
+        }
+
+        guard.remove_connection(7);
+        {
+            let g = guard.inner.lock().unwrap();
+            assert!(!g.conn_timestamps.contains_key(&7));
+            assert!(!g.lru_cache.contains_key(&(7, seed.to_vec())));
+            assert!(!g.lru_order.iter().any(|(cid, _)| *cid == 7));
+        }
+    }
+
+    #[test]
+    fn gpu_challenge_batch_step_terminates_without_u64_wraparound() {
+        let nonces_per_batch =
+            (CHALLENGE_GRID_X as u64) * (CHALLENGE_BLOCK_X as u64) * NONCES_PER_THREAD_BATCH;
+        assert_eq!(0u64.wrapping_sub(nonces_per_batch) % nonces_per_batch, 0);
+        let last_start = u64::MAX - nonces_per_batch + 1;
+        assert_eq!(next_nonce_batch_start(0, nonces_per_batch), Some(nonces_per_batch));
+        assert_eq!(next_nonce_batch_start(last_start, nonces_per_batch), None);
     }
 
     #[test]

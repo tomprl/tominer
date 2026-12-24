@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -69,6 +69,33 @@ pub struct GpuMeterSnapshot {
     pub last_progress_secs_ago: u64,
 }
 
+impl GpuMeterSnapshot {
+    /// Instantaneous (`10 s` sliding window) hashrate in `H/s`.
+    pub const fn hashrate_instant_hs(&self) -> f64 {
+        self.hashrate_instant_hs
+    }
+
+    /// Rolling `1 m` EWMA hashrate in `H/s`.
+    pub const fn hashrate_1m_hs(&self) -> f64 {
+        self.hashrate_1m_hs
+    }
+
+    /// Rolling `15 m` EWMA hashrate in `H/s`.
+    pub const fn hashrate_15m_hs(&self) -> f64 {
+        self.hashrate_15m_hs
+    }
+
+    /// Rolling `1 h` EWMA hashrate in `H/s`.
+    pub const fn hashrate_1h_hs(&self) -> f64 {
+        self.hashrate_1h_hs
+    }
+
+    /// Rolling `6 h` EWMA hashrate in `H/s`.
+    pub const fn hashrate_6h_hs(&self) -> f64 {
+        self.hashrate_6h_hs
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct EwmaWindow {
     tau_secs: f64,
@@ -94,16 +121,24 @@ impl EwmaWindow {
         self.active_secs += dt_secs;
     }
 
-    /// Cold-start bias-corrected EWMA rate in `H/s`.
-    fn value(&self) -> f64 {
+    /// Cold-start bias-corrected EWMA rate in `H/s`, optionally decaying toward `0.0` over
+    /// `idle_decay_secs` of unpaused GPU stall time beyond the instant window.
+    fn value_with_idle(&self, idle_decay_secs: f64) -> f64 {
         if self.active_secs <= 0.0 {
             return 0.0;
         }
-        let bias = 1.0 - (-self.active_secs / self.tau_secs).exp();
+        let mut raw = self.raw_value;
+        let mut active = self.active_secs;
+        if idle_decay_secs > 0.0 && idle_decay_secs.is_finite() {
+            let decay = (-idle_decay_secs / self.tau_secs).exp();
+            raw *= decay;
+            active += idle_decay_secs;
+        }
+        let bias = 1.0 - (-active / self.tau_secs).exp();
         if bias <= 1e-12 {
-            self.raw_value
+            raw
         } else {
-            self.raw_value / bias
+            raw / bias
         }
     }
 }
@@ -130,7 +165,8 @@ pub struct GpuHashrateMeter {
     prof_d2h_ms_sum: f64,
     prof_sync_wait_ms_sum: f64,
     prof_blake3_hits: u64,
-    instant_ring: VecDeque<(Instant, u128, Duration)>,
+    instant_ring: Mutex<VecDeque<(Instant, u128, Duration)>>,
+    last_sample_at: Option<Instant>,
     ewma_1m: EwmaWindow,
     ewma_15m: EwmaWindow,
     ewma_1h: EwmaWindow,
@@ -166,7 +202,8 @@ impl GpuHashrateMeter {
             prof_d2h_ms_sum: 0.0,
             prof_sync_wait_ms_sum: 0.0,
             prof_blake3_hits: 0,
-            instant_ring: VecDeque::new(),
+            instant_ring: Mutex::new(VecDeque::new()),
+            last_sample_at: None,
             ewma_1m: EwmaWindow::new(TAU_1M_SECS),
             ewma_15m: EwmaWindow::new(TAU_15M_SECS),
             ewma_1h: EwmaWindow::new(TAU_1H_SECS),
@@ -178,12 +215,16 @@ impl GpuHashrateMeter {
     /// Updates pause state; while paused, instant rate reports `0.0` and EWMA decay freezes.
     pub fn set_paused(&mut self, paused: bool) {
         if paused && !self.paused {
-            self.instant_ring.clear();
+            if let Ok(mut ring) = self.instant_ring.lock() {
+                ring.clear();
+            }
+            self.last_sample_at = None;
         }
         self.paused = paused;
         if !paused {
             self.last_progress_mono_ms
                 .store(monotonic_now_ms(), Ordering::Release);
+            self.last_sample_at = Some(Instant::now());
         }
     }
 
@@ -218,13 +259,10 @@ impl GpuHashrateMeter {
 
         if !self.paused && dt_secs > 0.0 {
             let now = Instant::now();
-            self.instant_ring.push_back((now, delta_work, slice_duration));
-            while let Some((ts, _, _)) = self.instant_ring.front() {
-                if now.saturating_duration_since(*ts) > INSTANT_WINDOW {
-                    self.instant_ring.pop_front();
-                } else {
-                    break;
-                }
+            self.last_sample_at = Some(now);
+            if let Ok(mut ring) = self.instant_ring.lock() {
+                ring.push_back((now, delta_work, slice_duration));
+                Self::prune_ring(&mut ring, now);
             }
 
             let inst_rate = (delta_work as f64) / dt_secs;
@@ -235,6 +273,92 @@ impl GpuHashrateMeter {
         }
 
         Ok(())
+    }
+
+    fn prune_ring(ring: &mut VecDeque<(Instant, u128, Duration)>, now: Instant) {
+        while let Some(&(ts, _, _)) = ring.front() {
+            if now.saturating_duration_since(ts) > INSTANT_WINDOW {
+                ring.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn idle_decay_secs(&self, now: Instant) -> f64 {
+        if self.paused {
+            return 0.0;
+        }
+        let Some(last) = self.last_sample_at else {
+            return 0.0;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed > INSTANT_WINDOW {
+            elapsed.saturating_sub(INSTANT_WINDOW).as_secs_f64()
+        } else {
+            0.0
+        }
+    }
+
+    /// Prunes expired `instant_ring` entries relative to `Instant::now()`.
+    pub fn prune_expired(&self) {
+        if let Ok(mut ring) = self.instant_ring.lock() {
+            Self::prune_ring(&mut ring, Instant::now());
+        }
+    }
+
+    /// Returns the current pruned `10 s` instantaneous hashrate in `H/s` (decays to `0.0` on stall).
+    pub fn hashrate_instant_hs(&self) -> f64 {
+        self.instant_hs_at(Instant::now())
+    }
+
+    /// Returns the genuine rolling `1 m` EWMA hashrate in `H/s`.
+    pub fn hashrate_1m_hs(&self) -> f64 {
+        self.ewma_1m
+            .value_with_idle(self.idle_decay_secs(Instant::now()))
+    }
+
+    /// Returns the genuine rolling `15 m` EWMA hashrate in `H/s`.
+    pub fn hashrate_15m_hs(&self) -> f64 {
+        self.ewma_15m
+            .value_with_idle(self.idle_decay_secs(Instant::now()))
+    }
+
+    /// Returns the genuine rolling `1 h` EWMA hashrate in `H/s`.
+    pub fn hashrate_1h_hs(&self) -> f64 {
+        self.ewma_1h
+            .value_with_idle(self.idle_decay_secs(Instant::now()))
+    }
+
+    /// Returns the genuine rolling `6 h` EWMA hashrate in `H/s`.
+    pub fn hashrate_6h_hs(&self) -> f64 {
+        self.ewma_6h
+            .value_with_idle(self.idle_decay_secs(Instant::now()))
+    }
+
+    fn instant_hs_at(&self, now: Instant) -> f64 {
+        if self.paused {
+            return 0.0;
+        }
+        let mut ring = match self.instant_ring.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Self::prune_ring(&mut ring, now);
+        if ring.is_empty() {
+            return 0.0;
+        }
+        let mut work_sum = 0u128;
+        let mut dur_sum = 0.0f64;
+        for &(_, w, d) in ring.iter() {
+            work_sum = work_sum.saturating_add(w);
+            dur_sum += d.as_secs_f64();
+        }
+        if dur_sum > 0.0 {
+            (work_sum as f64) / dur_sum
+        } else {
+            0.0
+        }
     }
 
     pub fn record_accepted_share(&mut self) {
@@ -312,23 +436,17 @@ impl GpuHashrateMeter {
         now.saturating_sub(last) / 1_000
     }
 
-    /// Captures a consistent telemetry snapshot.
+    /// Captures a consistent telemetry snapshot, pruning expired `instant_ring` entries so a
+    /// stalled GPU decays cleanly to `0 H/s`.
     pub fn snapshot(&self) -> GpuMeterSnapshot {
-        let hashrate_instant_hs = if self.paused || self.instant_ring.is_empty() {
-            0.0
-        } else {
-            let mut work_sum = 0u128;
-            let mut dur_sum = 0.0f64;
-            for &(_, w, d) in &self.instant_ring {
-                work_sum = work_sum.saturating_add(w);
-                dur_sum += d.as_secs_f64();
-            }
-            if dur_sum > 0.0 {
-                (work_sum as f64) / dur_sum
-            } else {
-                0.0
-            }
-        };
+        self.snapshot_at(Instant::now())
+    }
+
+    /// Captures a consistent telemetry snapshot evaluated at `now`, pruning expired `instant_ring`
+    /// entries relative to `now`.
+    pub fn snapshot_at(&self, now: Instant) -> GpuMeterSnapshot {
+        let hashrate_instant_hs = self.instant_hs_at(now);
+        let idle_decay = self.idle_decay_secs(now);
 
         let avg_slice_ms = if self.completed_slices > 0 {
             self.total_slice_ms / (self.completed_slices as f64)
@@ -358,10 +476,10 @@ impl GpuHashrateMeter {
 
         GpuMeterSnapshot {
             hashrate_instant_hs,
-            hashrate_1m_hs: self.ewma_1m.value(),
-            hashrate_15m_hs: self.ewma_15m.value(),
-            hashrate_1h_hs: self.ewma_1h.value(),
-            hashrate_6h_hs: self.ewma_6h.value(),
+            hashrate_1m_hs: self.ewma_1m.value_with_idle(idle_decay),
+            hashrate_15m_hs: self.ewma_15m.value_with_idle(idle_decay),
+            hashrate_1h_hs: self.ewma_1h.value_with_idle(idle_decay),
+            hashrate_6h_hs: self.ewma_6h.value_with_idle(idle_decay),
             nonces_per_sec,
             total_hashes: self.total_hashes,
             completed_slices: self.completed_slices,
@@ -392,6 +510,7 @@ mod tests {
             .unwrap();
         let snap = meter.snapshot();
         assert!((snap.hashrate_instant_hs - 5_000.0).abs() < 1e-6);
+        assert!((snap.hashrate_instant_hs() - 5_000.0).abs() < 1e-6);
         assert!((snap.nonces_per_sec - 5.0).abs() < 1e-6);
         assert_eq!(snap.iter_profile, None);
 
@@ -409,6 +528,73 @@ mod tests {
         assert!((prof.d2h_ms - 0.5).abs() < 1e-9);
         assert!((prof.sync_wait_ms - 0.5).abs() < 1e-9);
         assert_eq!(prof.blake3_hits, 7);
+    }
+
+    #[test]
+    fn snapshot_prunes_expired_instant_ring_and_decays_stalled_gpu_to_zero() {
+        let mut meter = GpuHashrateMeter::new();
+        meter.set_work_per_nonce(1_000);
+        meter
+            .record_slice(10, 1_000, Duration::from_secs(1))
+            .unwrap();
+
+        let fresh = meter.snapshot();
+        assert!((fresh.hashrate_instant_hs() - 10_000.0).abs() < 1e-6);
+        assert!((fresh.nonces_per_sec - 10.0).abs() < 1e-6);
+        assert_eq!(meter.instant_ring.lock().unwrap().len(), 1);
+
+        // Simulate a stalled GPU with no new slices beyond INSTANT_WINDOW (10 s).
+        let stalled_at = Instant::now() + INSTANT_WINDOW + Duration::from_secs(5);
+        let stalled = meter.snapshot_at(stalled_at);
+        assert_eq!(stalled.hashrate_instant_hs(), 0.0);
+        assert_eq!(stalled.nonces_per_sec, 0.0);
+        assert!(
+            meter.instant_ring.lock().unwrap().is_empty(),
+            "snapshot must prune expired instant_ring entries"
+        );
+        assert!(
+            stalled.hashrate_1m_hs() < fresh.hashrate_1m_hs(),
+            "unpaused stall past instant window must decay rolling EWMA"
+        );
+    }
+
+    #[test]
+    fn rolling_ewma_windows_1m_15m_1h_6h_are_distinct_and_pause_aware() {
+        let mut meter = GpuHashrateMeter::new();
+        // 300 s at 1,000 H/s, then 60 s at 5,000 H/s: shorter windows track the step faster.
+        for _ in 0..300 {
+            meter
+                .record_slice(1, 1_000, Duration::from_secs(1))
+                .unwrap();
+        }
+        for _ in 0..60 {
+            meter
+                .record_slice(5, 1_000, Duration::from_secs(1))
+                .unwrap();
+        }
+        let snap = meter.snapshot();
+        assert!((meter.hashrate_1m_hs() - snap.hashrate_1m_hs()).abs() < 1e-6);
+        assert!((meter.hashrate_15m_hs() - snap.hashrate_15m_hs()).abs() < 1e-6);
+        assert!((meter.hashrate_1h_hs() - snap.hashrate_1h_hs()).abs() < 1e-6);
+        assert!((meter.hashrate_6h_hs() - snap.hashrate_6h_hs()).abs() < 1e-6);
+        assert!(
+            snap.hashrate_1m_hs() > snap.hashrate_15m_hs()
+                && snap.hashrate_15m_hs() > snap.hashrate_1h_hs()
+                && snap.hashrate_1h_hs() > snap.hashrate_6h_hs(),
+            "expected 1m > 15m > 1h > 6h after step-up, got {:?}",
+            (
+                snap.hashrate_1m_hs(),
+                snap.hashrate_15m_hs(),
+                snap.hashrate_1h_hs(),
+                snap.hashrate_6h_hs()
+            )
+        );
+
+        // Pausing zeroes instant rate immediately while freezing EWMA values even far later.
+        meter.set_paused(true);
+        let paused = meter.snapshot_at(Instant::now() + Duration::from_secs(600));
+        assert_eq!(paused.hashrate_instant_hs(), 0.0);
+        assert!((paused.hashrate_1m_hs() - snap.hashrate_1m_hs()).abs() < 1e-6);
     }
 
     #[test]

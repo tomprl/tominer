@@ -21,10 +21,11 @@ pub use jobprep::{
 };
 pub use meter::{GpuHashrateMeter, GpuMeterSnapshot, IterProfileStats, MeterOverflowError};
 pub use params::{
-    a_leaf_count, b_leaf_count, effective_vram_budget_bytes, estimate_vram_bytes,
-    nonce_leaf_index, select_auto_geometry, tiles_per_nonce, to_hal_geometry, u_b_leaf_count,
-    v_b_leaf_count, validate_params, AutoGeometrySelection, QualifiedProfile, MERKLE_CHUNK_BYTES,
-    PEARL_MAX_K, PEARL_RANK, VRAM_GUARD_HEADROOM_BYTES, ZERO_SEED_CHUNKS, ZERO_SEED_REGION_BYTES,
+    a_leaf_count, b_leaf_count, effective_vram_budget_bytes, estimate_merkle_workspace_bytes,
+    estimate_vram_bytes, nonce_leaf_index, select_auto_geometry, tiles_per_nonce, to_hal_geometry,
+    u_b_leaf_count, v_b_leaf_count, validate_params, AutoGeometrySelection, QualifiedProfile,
+    MERKLE_CHUNK_BYTES, MERKLE_STREAM_SLAB_LEAVES, MERKLE_STREAM_SLAB_LOG2, PEARL_MAX_K,
+    PEARL_RANK, VRAM_GUARD_HEADROOM_BYTES, ZERO_SEED_CHUNKS, ZERO_SEED_REGION_BYTES,
 };
 pub use pow_ref::{
     bind_root_a, bind_root_b, blake3_keyed_chunk_cv, blake3_keyed_parent_cv,

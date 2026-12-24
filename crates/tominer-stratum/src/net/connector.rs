@@ -12,8 +12,8 @@ use tominer_core::protocol::PoolUri;
 use tracing::{debug, warn};
 
 use super::doh::{DohClient, DohConfig, DohEndpoint};
-use super::socks5::{connect_socks5, Socks5Target};
-use super::tls::{build_tls_connector, server_name_for_host, TlsOptions};
+use super::socks5::{connect_socks5, connect_socks5_addrs, Socks5Target};
+use super::tls::{build_tls_connector_async, server_name_for_host, TlsOptions};
 use super::{NetError, NetStream};
 
 /// Default TCP/TLS connect timeout.
@@ -96,10 +96,11 @@ impl Connector {
             );
         }
 
-        let tls_connector = build_tls_connector(&TlsOptions {
+        let tls_connector = build_tls_connector_async(&TlsOptions {
             verify,
             extra_root_certs: self.config.extra_root_certs.clone(),
-        })?;
+        })
+        .await?;
         let server_name = server_name_for_host(&uri.host)?;
 
         let tls_stream = timeout(
@@ -118,6 +119,41 @@ impl Connector {
         Ok(NetStream::Tls(Box::new(tls_stream)))
     }
 
+    /// Resolves `proxy.host` without leaking to OS DNS under `DnsOverHttpsMode::Strict` (using a
+    /// direct IP-literal DoH bootstrap connector when `proxy.host` is a hostname and DoH is
+    /// enabled), then connects the SOCKS5 tunnel to `target`.
+    async fn connect_via_proxy(
+        &self,
+        proxy: &ProxyConfig,
+        target: &Socks5Target,
+    ) -> Result<TcpStream, NetError> {
+        if let Ok(ip) = proxy.host.parse::<IpAddr>() {
+            return connect_socks5_addrs(
+                proxy,
+                &[SocketAddr::new(ip, proxy.port)],
+                target,
+                self.config.connect_timeout,
+            )
+            .await;
+        }
+
+        if self.config.doh_mode != DnsOverHttpsMode::Off {
+            // Resolve the proxy hostname via direct IP-literal DoH (proxy-free bootstrap
+            // connector avoids recursion while strictly refusing OS DNS fallback in Strict mode).
+            let mut bootstrap_cfg = self.config.clone();
+            bootstrap_cfg.proxy = None;
+            let bootstrap = Connector::new(bootstrap_cfg)?;
+            let ips = bootstrap.doh.resolve(&proxy.host, &bootstrap).await?;
+            let addrs: Vec<SocketAddr> = ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, proxy.port))
+                .collect();
+            return connect_socks5_addrs(proxy, &addrs, target, self.config.connect_timeout).await;
+        }
+
+        connect_socks5(proxy, target, self.config.connect_timeout).await
+    }
+
     /// Connects a verified TLS socket to a DoH endpoint, tunneling through SOCKS5 when `--proxy`
     /// is configured so zero direct IP leaks occur.
     pub(crate) async fn connect_doh_tls(
@@ -126,7 +162,7 @@ impl Connector {
     ) -> Result<TlsStream<TcpStream>, NetError> {
         let tcp = if let Some(proxy) = &self.config.proxy {
             let target = Socks5Target::from_host_port_remote(&endpoint.host, endpoint.port);
-            connect_socks5(proxy, &target, self.config.connect_timeout).await?
+            Box::pin(self.connect_via_proxy(proxy, &target)).await?
         } else if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
             timeout(
                 self.config.connect_timeout,
@@ -156,10 +192,11 @@ impl Connector {
 
         let _ = tcp.set_nodelay(true);
 
-        let tls_connector = build_tls_connector(&TlsOptions {
+        let tls_connector = build_tls_connector_async(&TlsOptions {
             verify: true,
             extra_root_certs: self.config.extra_root_certs.clone(),
-        })?;
+        })
+        .await?;
         let server_name = server_name_for_host(&endpoint.host)?;
 
         timeout(
@@ -187,7 +224,7 @@ impl Connector {
                         port,
                         "connecting via SOCKS5 (remote DNS)"
                     );
-                    connect_socks5(proxy, &target, self.config.connect_timeout).await
+                    self.connect_via_proxy(proxy, &target).await
                 }
                 ProxyDnsMode::Local => {
                     let ips = self.doh.resolve(host, self).await?;
@@ -200,7 +237,7 @@ impl Connector {
                             port,
                             "connecting via SOCKS5 (local DNS)"
                         );
-                        match connect_socks5(proxy, &target, self.config.connect_timeout).await {
+                        match self.connect_via_proxy(proxy, &target).await {
                             Ok(s) => return Ok(s),
                             Err(e) => last_err = Some(e),
                         }

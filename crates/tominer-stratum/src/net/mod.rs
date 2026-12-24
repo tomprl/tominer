@@ -17,8 +17,8 @@ use tokio_rustls::client::TlsStream;
 
 pub use connector::{Connector, ConnectorConfig};
 pub use doh::{DohClient, DohConfig, DohEndpoint};
-pub use socks5::{connect_socks5, Socks5Target};
-pub use tls::{build_tls_connector, server_name_for_host, TlsOptions};
+pub use socks5::{connect_socks5, connect_socks5_addrs, Socks5Target};
+pub use tls::{build_tls_connector, build_tls_connector_async, server_name_for_host, TlsOptions};
 
 /// Errors produced by the `tominer-stratum` transport layer.
 #[derive(Debug, Error)]

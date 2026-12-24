@@ -393,6 +393,14 @@ struct DnsJsonAnswer {
     data: String,
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn send_http1_request(
     endpoint: &DohEndpoint,
     connector: &Connector,
@@ -408,9 +416,11 @@ async fn send_http1_request(
         .await
         .map_err(|e| NetError::DohError(format!("HTTP/1.1 handshake failed: {e}")))?;
 
-    let conn_task = tokio::spawn(async move {
+    // Guard ensures `conn_task` is aborted on every exit path, including early errors and outer
+    // `tokio::time::timeout` future cancellation.
+    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let mut req_builder = Request::builder()
         .method(method)
@@ -448,7 +458,6 @@ async fn send_http1_request(
         })?
         .to_bytes();
 
-    conn_task.abort();
     Ok((status, collected))
 }
 

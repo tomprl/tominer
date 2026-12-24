@@ -93,8 +93,10 @@ async fn spawn_mock_doh_server() -> (
                         }
 
                         if path == "/resolve" || path == "/fallback415" {
-                            let body = if query.contains("name=pool.pearl.example") {
-                                json!({"Status": 0, "Answer": [{"name": "pool.pearl.example", "type": 1, "TTL": 60, "data": "127.0.0.1"}]}).to_string()
+                            let body = if query.contains("name=pool.pearl.example")
+                                || query.contains("name=proxy.pearl.example")
+                            {
+                                json!({"Status": 0, "Answer": [{"name": "pearl.example", "type": 1, "TTL": 60, "data": "127.0.0.1"}]}).to_string()
                             } else {
                                 json!({"Status": 3}).to_string()
                             };
@@ -108,7 +110,9 @@ async fn spawn_mock_doh_server() -> (
                         // RFC 8484 POST /dns-query
                         let body_bytes = req.into_body().collect().await?.to_bytes();
                         let qname = extract_dns_qname(&body_bytes);
-                        let resp_wire = if qname == "pool.pearl.example" {
+                        let resp_wire = if qname == "pool.pearl.example"
+                            || qname == "proxy.pearl.example"
+                        {
                             build_a_response(&body_bytes, Ipv4Addr::LOCALHOST)
                         } else {
                             build_nxdomain_response(&body_bytes)
@@ -577,4 +581,230 @@ async fn tls_strict_ip_san_and_insecure_scheme() {
     assert!(no_roots.connect_pool(&insecure_uri).await.is_ok());
 
     tls_server.abort();
+}
+
+/// H4 regression test: under `--dns-over-https strict`, a hostname `--proxy` is resolved
+/// strictly through `DohClient` with ZERO OS `getaddrinfo` fallback.
+#[tokio::test]
+async fn h4_strict_doh_resolves_hostname_proxy_via_doh_with_zero_os_dns_fallback() {
+    let (doh_addr, cert, doh_hits, doh_task) = spawn_mock_doh_server().await;
+
+    let pool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = pool_listener.local_addr().unwrap();
+    let pool_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = pool_listener.accept().await {}
+    });
+
+    let (s5_addr, audits, s5_task) =
+        spawn_mock_socks5_trap("alice", "s3cr3t", 0x00, Some(pool_addr)).await;
+
+    // 1. Positive (Remote proxy DNS): `proxy.pearl.example` does not exist in OS DNS;
+    //    must resolve via IP-literal DoH and tunnel cleanly through SOCKS5.
+    let hits_before = doh_hits.load(Ordering::SeqCst);
+    let remote_connector = Connector::new(ConnectorConfig {
+        proxy: Some(
+            ProxyConfig::parse(
+                &format!("socks5://alice:s3cr3t@proxy.pearl.example:{}", s5_addr.port()),
+                None,
+                None,
+                ProxyDnsMode::Remote,
+            )
+            .unwrap(),
+        ),
+        doh_mode: DnsOverHttpsMode::Strict,
+        doh_urls: vec![format!("https://127.0.0.1:{}/dns-query", doh_addr.port())],
+        extra_root_certs: vec![cert.clone()],
+        ..ConnectorConfig::default()
+    })
+    .unwrap();
+
+    let pool_uri = PoolUri::parse(&format!(
+        "stratum+tcp://pool.pearl.example:{}",
+        pool_addr.port()
+    ))
+    .unwrap();
+    let _stream = remote_connector
+        .connect_pool(&pool_uri)
+        .await
+        .expect("hostname proxy must resolve via DoH in strict mode");
+    assert!(
+        doh_hits.load(Ordering::SeqCst) > hits_before,
+        "proxy.pearl.example must be resolved via DoH"
+    );
+    assert_eq!(audits.lock().await.len(), 1);
+
+    // 2. Positive (Local proxy DNS): bootstrap DoH resolves proxy.pearl.example directly,
+    //    then pool DoH and pool TCP both tunnel through SOCKS5!
+    let (s5_local_addr, local_audits, s5_local_task) =
+        spawn_mock_socks5_trap("alice", "s3cr3t", 0x00, None).await;
+    let local_connector = Connector::new(ConnectorConfig {
+        proxy: Some(
+            ProxyConfig::parse(
+                &format!(
+                    "socks5://alice:s3cr3t@proxy.pearl.example:{}",
+                    s5_local_addr.port()
+                ),
+                None,
+                None,
+                ProxyDnsMode::Local,
+            )
+            .unwrap(),
+        ),
+        doh_mode: DnsOverHttpsMode::Strict,
+        doh_urls: vec![format!("https://127.0.0.1:{}/dns-query", doh_addr.port())],
+        extra_root_certs: vec![cert.clone()],
+        ..ConnectorConfig::default()
+    })
+    .unwrap();
+    let _stream_local = local_connector
+        .connect_pool(&pool_uri)
+        .await
+        .expect("hostname proxy + local proxy DNS must resolve via DoH without recursion");
+    assert_eq!(local_audits.lock().await.len(), 2);
+    s5_local_task.abort();
+
+    // 3. Negative (Zero OS DNS fallback): `localhost` WOULD resolve to 127.0.0.1 via OS
+    //    `getaddrinfo` and connect to `s5_addr`, so refusing it with 0 proxy audits proves
+    //    OS DNS is NEVER invoked under strict DoH!
+    let audits_before = audits.lock().await.len();
+    let localhost_proxy_connector = Connector::new(ConnectorConfig {
+        proxy: Some(
+            ProxyConfig::parse(
+                &format!("socks5://alice:s3cr3t@localhost:{}", s5_addr.port()),
+                None,
+                None,
+                ProxyDnsMode::Remote,
+            )
+            .unwrap(),
+        ),
+        doh_mode: DnsOverHttpsMode::Strict,
+        doh_urls: vec![format!("https://127.0.0.1:{}/dns-query", doh_addr.port())],
+        extra_root_certs: vec![cert.clone()],
+        ..ConnectorConfig::default()
+    })
+    .unwrap();
+    let err = localhost_proxy_connector
+        .connect_pool(&pool_uri)
+        .await
+        .err()
+        .expect("strict DoH must refuse single-label localhost proxy without OS DNS fallback");
+    assert!(
+        matches!(err, NetError::DnsRefusedLocalName { .. }),
+        "expected DnsRefusedLocalName, got {err:?}"
+    );
+    assert_eq!(
+        audits.lock().await.len(),
+        audits_before,
+        "zero connections may reach SOCKS5 when strict DoH refuses localhost proxy"
+    );
+
+    // 4. Negative (NXDOMAIN): non-existent proxy hostname fails closed with no OS fallback.
+    let nx_proxy_connector = Connector::new(ConnectorConfig {
+        proxy: Some(
+            ProxyConfig::parse(
+                &format!("socks5://alice:s3cr3t@nxproxy.pearl.example:{}", s5_addr.port()),
+                None,
+                None,
+                ProxyDnsMode::Remote,
+            )
+            .unwrap(),
+        ),
+        doh_mode: DnsOverHttpsMode::Strict,
+        doh_urls: vec![format!("https://127.0.0.1:{}/dns-query", doh_addr.port())],
+        extra_root_certs: vec![cert.clone()],
+        ..ConnectorConfig::default()
+    })
+    .unwrap();
+    let nx_err = nx_proxy_connector.connect_pool(&pool_uri).await.err().unwrap();
+    assert!(
+        nx_err.to_string().contains("strict: no system-resolver fallback"),
+        "unexpected strict DoH NXDOMAIN proxy error: {nx_err}"
+    );
+
+    // 5. Negative (Non-IP DoH endpoint + hostname proxy under Strict): refuses bootstrap loop.
+    let non_ip_doh_connector = Connector::new(ConnectorConfig {
+        proxy: Some(
+            ProxyConfig::parse(
+                &format!("socks5://alice:s3cr3t@proxy.pearl.example:{}", s5_addr.port()),
+                None,
+                None,
+                ProxyDnsMode::Remote,
+            )
+            .unwrap(),
+        ),
+        doh_mode: DnsOverHttpsMode::Strict,
+        doh_urls: vec!["https://dns.google/dns-query".to_string()],
+        extra_root_certs: vec![cert],
+        ..ConnectorConfig::default()
+    })
+    .unwrap();
+    let non_ip_err = non_ip_doh_connector
+        .connect_pool(&pool_uri)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(non_ip_err, NetError::DohError(_)),
+        "expected DohError refusing non-IP DoH endpoint, got {non_ip_err:?}"
+    );
+
+    s5_task.abort();
+    pool_task.abort();
+    doh_task.abort();
+}
+
+/// M10 regression test: DoH request timeout aborts `conn_task` promptly so the TLS/HTTP
+/// connection closes cleanly rather than leaking background tasks/sockets.
+#[tokio::test]
+async fn m10_doh_timeout_aborts_conn_task_and_closes_socket() {
+    let (cert, key) = generate_loopback_cert();
+    let acceptor = make_tls_acceptor(cert.clone(), key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let stalled_server = tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener.accept().await {
+            if let Ok(mut tls) = acceptor.accept(tcp).await {
+                let mut buf = [0u8; 512];
+                // Read the HTTP request, then never send a response; wait for client EOF/close.
+                let _ = tls.read(&mut buf).await;
+                loop {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => {
+                            let _ = eof_tx.send(());
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    });
+
+    let connector = Connector::new(ConnectorConfig {
+        doh_mode: DnsOverHttpsMode::Strict,
+        doh_urls: vec![format!("https://127.0.0.1:{}/dns-query", addr.port())],
+        doh_timeout: Duration::from_millis(120),
+        extra_root_certs: vec![cert],
+        ..ConnectorConfig::default()
+    })
+    .unwrap();
+
+    let err = connector
+        .resolve_host("stalled.pearl.example")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected DoH timeout error, got {err}"
+    );
+
+    // If `conn_task` were leaked, the client TLS socket would stay open indefinitely.
+    tokio::time::timeout(Duration::from_secs(2), eof_rx)
+        .await
+        .expect("aborted DoH conn_task must drop socket so server observes EOF promptly")
+        .unwrap();
+
+    stalled_server.abort();
 }

@@ -319,14 +319,28 @@ impl PoolManagerHandle {
     /// On `false -> true`, drains and drops the pool socket (`IdleScheduleOff`).
     /// On `true -> false`, reconnects immediately.
     pub fn set_all_gpus_scheduled_off(&self, off: bool) {
-        let _ = self.scheduled_off_tx.send(off);
+        self.scheduled_off_tx.send_if_modified(|cur| {
+            if *cur == off {
+                false
+            } else {
+                *cur = off;
+                true
+            }
+        });
     }
 
     /// Notifies `PoolManager` whether all GPUs are paused (`thermal | schedule | api`).
     ///
     /// Suspends `--job-timeout` while all GPUs are paused.
     pub fn set_all_gpus_paused(&self, paused: bool) {
-        let _ = self.paused_tx.send(paused);
+        self.paused_tx.send_if_modified(|cur| {
+            if *cur == paused {
+                false
+            } else {
+                *cur = paused;
+                true
+            }
+        });
     }
 
     /// Updates the JSON payload transmitted by opt-in `--report-stats` (`mining.stats`).
@@ -446,7 +460,7 @@ async fn run_pool_manager(
 
     loop {
         // 1. Honor IdleScheduleOff before attempting any outbound connection.
-        if *scheduled_off_rx.borrow() {
+        if *scheduled_off_rx.borrow_and_update() {
             let off_since = Instant::now();
             info!("schedule: all GPUs scheduled-off — idling without pool connection");
             let _ = ctx.job_tx.send(None);
@@ -506,11 +520,8 @@ async fn run_pool_manager(
                         Some(ManagerCommand::Shutdown(_)) | None => return,
                     }
                 }
-                Ok(()) = scheduled_off_rx.changed() => {
-                    if *scheduled_off_rx.borrow() {
-                        continue;
-                    }
-                    None
+                Ok(_) = scheduled_off_rx.wait_for(|&off| off) => {
+                    continue;
                 }
             };
 
@@ -718,6 +729,7 @@ async fn run_pool_manager(
         if let Some(target_idx) = switched_to {
             active_idx = target_idx;
             consecutive_failures = 0;
+            tried_auto_encodings[target_idx].clear();
             backup_entered_at = if target_idx > 0 {
                 Some(Instant::now())
             } else {
@@ -779,6 +791,31 @@ async fn run_pool_manager(
                         "switched pool proof encoding after compression mismatch; reconnecting immediately"
                     );
                     continue;
+                }
+                SessionExitReason::ProofEncodingMismatch { current, suggested } => {
+                    warn!(
+                        pool = %config.pools[active_idx],
+                        %current,
+                        %suggested,
+                        "proof encoding auto-fallback exhausted; failing over"
+                    );
+                    if pool_count > 1 {
+                        active_idx = (active_idx + 1) % pool_count;
+                        consecutive_failures = 0;
+                        backup_entered_at = if active_idx > 0 {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
+                        set_snapshot_pool(
+                            &ctx.runtime_snapshot,
+                            active_idx,
+                            &config.pools[active_idx],
+                            false,
+                        );
+                        continue;
+                    }
+                    consecutive_failures = consecutive_failures.saturating_add(1);
                 }
                 SessionExitReason::MaxRejectsExceeded
                 | SessionExitReason::MaxDifficultyExceeded { .. } => {
@@ -906,6 +943,9 @@ fn is_healthy_session(
     accepted_delta: u64,
     received_valid_job: bool,
 ) -> bool {
+    if matches!(reason, Some(SessionExitReason::ProofEncodingMismatch { .. })) {
+        return false;
+    }
     if accepted_delta > 0 {
         return true;
     }
@@ -1030,6 +1070,30 @@ mod tests {
             jt,
             wst,
             0,
+            true,
+        ));
+
+        // ProofEncodingMismatch is NEVER treated as a healthy session, even after >= 60 s uptime.
+        assert!(!is_healthy_session(
+            Duration::from_secs(120),
+            Some(&SessionExitReason::ProofEncodingMismatch {
+                current: ProofEncoding::Zstd,
+                suggested: ProofEncoding::Gzip,
+            }),
+            jt,
+            wst,
+            0,
+            true,
+        ));
+        assert!(!is_healthy_session(
+            Duration::from_secs(120),
+            Some(&SessionExitReason::ProofEncodingMismatch {
+                current: ProofEncoding::Zstd,
+                suggested: ProofEncoding::Gzip,
+            }),
+            jt,
+            wst,
+            5,
             true,
         ));
     }

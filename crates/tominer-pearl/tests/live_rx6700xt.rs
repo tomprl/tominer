@@ -31,10 +31,12 @@ use tominer_hal::{
     LaunchDims, MemoryClockSnapshot, VerifiedBundle,
 };
 use tominer_pearl::{
-    compute_header_hash, decode_plain_proof_wire, prepare_gpu_job_with_version,
-    run_startup_selftest, verify_candidate, verify_challenge_solution_cpu, CandidateHit,
-    FrozenNonceFrame, GpuChallengeRunner, GpuHashrateMeter, NoncePartition, ProofWorker,
-    ProofWorkerConfig, ProofWorkerEvent, QualifiedProfile, SelfTestFaultInjection, SliceExecutor,
+    compute_header_hash, decode_plain_proof_wire, estimate_merkle_workspace_bytes,
+    prepare_gpu_job_with_options, prepare_gpu_job_with_version, run_startup_selftest,
+    verify_candidate, verify_challenge_solution_cpu, verify_merkle_proof, CandidateHit,
+    FrozenNonceFrame, GpuChallengeRunner, GpuHashrateMeter, JobPrepOptions, NoncePartition,
+    ProofWorker, ProofWorkerConfig, ProofWorkerEvent, QualifiedProfile, SelfTestFaultInjection,
+    SliceExecutor,
 };
 use tominer_stratum::{PoolManager, PoolManagerConfig};
 
@@ -189,6 +191,98 @@ fn live_rx6700xt_full_m1_validation_and_mock_pool_mining() {
         sol.nonce,
         &sol.hash_hex[..16],
         t3.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // 4b. H2 bounded streaming GPU Merkle folding on live RX 6700 XT across DefaultArch,
+    //     multi-slab Gen8x16, and multi-slab Gen16x12 (base_fill=0 and +63) with CPU parity.
+    let t_h2 = Instant::now();
+    {
+        use tominer_core::protocol::{PearlMiningConfig, PearlMiningParams};
+        let mut h2_hdr = [0x67u8; 76];
+        h2_hdr[..4].copy_from_slice(&0x2000_0003u32.to_le_bytes());
+
+        let cases = [
+            (
+                "DefaultArch/fill0",
+                QualifiedProfile::DefaultArch.mining_config(),
+                false,
+                true,
+                false,
+            ),
+            (
+                "Gen8x16/fill0",
+                PearlMiningConfig::with_strided_rdna2_8x16(PearlMiningParams {
+                    m: 4_097,
+                    n: 16_640, // 532,480 leaves (> 524,288 -> 2 streaming slabs on GPU)
+                    k: 32_768,
+                    rank: 128,
+                    rows_pattern: 8,
+                    cols_pattern: 16,
+                }),
+                false,
+                true,
+                false,
+            ),
+            (
+                "Gen8x16/fill63",
+                PearlMiningConfig::with_strided_rdna2_8x16(PearlMiningParams {
+                    m: 4_097,
+                    n: 16_640,
+                    k: 32_768,
+                    rank: 128,
+                    rows_pattern: 8,
+                    cols_pattern: 16,
+                }),
+                false,
+                true,
+                true,
+            ),
+            (
+                "Gen16x12/fill63",
+                PearlMiningConfig::with_strided_16x12(PearlMiningParams {
+                    m: 5_121,
+                    n: 16_896, // 540,672 leaves (> 524,288 -> 2 streaming slabs on GPU)
+                    k: 32_768,
+                    rank: 128,
+                    rows_pattern: 16,
+                    cols_pattern: 12,
+                }),
+                true,
+                false,
+                false,
+            ),
+        ];
+
+        for (label, cfg, compact128, basis_only, use_base_fill_63) in cases {
+            assert!(estimate_merkle_workspace_bytes(&cfg.params) <= 64 * 1024 * 1024);
+            let job = prepare_gpu_job_with_options(
+                dev.as_ref(),
+                exact_lane.jobprep_module(),
+                shadow_stream,
+                &h2_hdr,
+                cfg.params,
+                JobPrepOptions {
+                    cert_version: 3,
+                    verify_merkle_parity: true,
+                    rows_pattern_spec: cfg.rows_pattern_spec,
+                    cols_pattern_spec: cfg.cols_pattern_spec,
+                    compact128,
+                    basis_only,
+                    use_base_fill_63,
+                },
+            )
+            .unwrap_or_else(|e| panic!("[live_rx6700xt] H2 streaming jobprep {label} failed: {e}"));
+            let proof = job.open_plain_proof(42, 0, 0).expect("open_plain_proof");
+            verify_merkle_proof(&job.job_key, &proof.a.proof, "A")
+                .unwrap_or_else(|e| panic!("[live_rx6700xt] H2 {label} A proof mismatch: {e}"));
+            verify_merkle_proof(&job.job_key, &proof.bt.proof, "B")
+                .unwrap_or_else(|e| panic!("[live_rx6700xt] H2 {label} B proof mismatch: {e}"));
+            job.free_all(dev.as_ref());
+        }
+    }
+    eprintln!(
+        "[live_rx6700xt] Step 4b PASS: H2 bounded streaming GPU Merkle parity (DefaultArch, Gen8x16 fill0/+63, Gen16x12 +63) ({:.1} ms)",
+        t_h2.elapsed().as_secs_f64() * 1000.0
     );
 
     // 5. Live RX 6700 XT mining against mock Pearl Stratum v2 pool (`cert_version: 3`)

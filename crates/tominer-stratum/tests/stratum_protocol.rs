@@ -1880,3 +1880,348 @@ async fn explicit_per_pool_proof_encoding_works_on_first_share() {
     let _ = tokio::time::timeout(Duration::from_secs(2), gzip_server).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), raw_server).await;
 }
+
+/// M8 regression test: `mining.set_difficulty` updating the active job target MUST set
+/// `clean_jobs = false` so downstream GPU workers do not fire full GPU aborts.
+#[tokio::test]
+async fn m8_set_difficulty_update_clears_clean_jobs_flag() {
+    use tominer_core::protocol::difficulty_to_target_be;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let _ = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
+
+        // Initial notify arrives with clean_jobs = true.
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "m8_job", "header": "aa".repeat(76), "target": "ff".repeat(32), "clean_jobs": true}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Mid-job vardiff update must re-broadcast updated target with clean_jobs = false!
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.set_difficulty", "params": [16.0]}),
+        )
+        .await;
+        while read_json_line(&mut reader).await.is_some() {}
+    });
+
+    let uri = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", addr.port())).unwrap();
+    let (handle, task) = PoolManager::spawn(PoolManagerConfig::new(
+        vec![uri],
+        PoolIdentity::resolve("w", None).unwrap(),
+        "x",
+    ))
+    .unwrap();
+
+    let mut job_rx = handle.job_receiver();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "m8_job")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let initial = job_rx.borrow().clone().unwrap();
+    assert!(initial.clean_jobs);
+    let initial_gen = initial.job_generation;
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.diff == Some(16.0))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let updated = job_rx.borrow().clone().unwrap();
+    assert_eq!(updated.job_id, "m8_job");
+    assert_eq!(updated.job_generation, initial_gen);
+    assert_eq!(updated.target_be, difficulty_to_target_be(16.0).unwrap());
+    assert!(
+        !updated.clean_jobs,
+        "mining.set_difficulty update MUST set clean_jobs=false to avoid GPU aborts"
+    );
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    server.abort();
+}
+
+/// M9 regression test: `pearl.challenge` dedup tracks `(seed_hex, difficulty)` (admitting
+/// difficulty upgrades while suppressing <= difficulty duplicates) AND evicts seeds cancelled
+/// by `clean_jobs = true` so pool retries are not permanently dropped.
+#[tokio::test]
+async fn m9_challenge_dedup_admits_difficulty_upgrades_and_retries_after_clean_jobs() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let _ = read_json_line(&mut reader).await.unwrap();
+        write_json_line(&mut wh, &json!({"id": 1, "result": true, "error": null})).await;
+
+        let seed_upgrade = "cafe01".repeat(8);
+        // 1. Solve seed_upgrade at diff=4.
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": seed_upgrade, "difficulty": 4}}),
+        )
+        .await;
+        let r1 = read_json_line(&mut reader).await.unwrap();
+        assert_eq!(r1["method"], "pearl.challenge_response");
+        assert_eq!(r1["params"]["seed"], seed_upgrade);
+        write_json_line(&mut wh, &json!({"id": r1["id"], "result": true, "error": null})).await;
+
+        // 2. Duplicate at same diff=4 -> suppressed; upgrade to diff=10 -> MUST be admitted & solved!
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": seed_upgrade, "difficulty": 4}}),
+        )
+        .await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": seed_upgrade, "difficulty": 10}}),
+        )
+        .await;
+        let r2 = read_json_line(&mut reader).await.unwrap();
+        assert_eq!(r2["method"], "pearl.challenge_response");
+        assert_eq!(r2["params"]["seed"], seed_upgrade);
+        let h2: [u8; 32] = hex::decode(r2["params"]["hash"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(
+            leading_zero_bits(&h2) >= 10,
+            "upgraded challenge must satisfy new difficulty >= 10"
+        );
+        write_json_line(&mut wh, &json!({"id": r2["id"], "result": true, "error": null})).await;
+
+        // 3. Hard challenge (diff=48) cancelled by clean_jobs=true, then retried at diff=4 -> MUST be solved!
+        let seed_retry = "beef02".repeat(8);
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": seed_retry, "difficulty": 48}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "clean_evict", "header": "aa".repeat(76), "target": "ff".repeat(32), "clean_jobs": true}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Retry the exact same seed after clean_jobs evicted it!
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "pearl.challenge", "params": {"seed": seed_retry, "difficulty": 4}}),
+        )
+        .await;
+        let r3 = read_json_line(&mut reader).await.unwrap();
+        assert_eq!(r3["method"], "pearl.challenge_response");
+        assert_eq!(r3["params"]["seed"], seed_retry);
+        let h3: [u8; 32] = hex::decode(r3["params"]["hash"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(leading_zero_bits(&h3) >= 4);
+        write_json_line(&mut wh, &json!({"id": r3["id"], "result": true, "error": null})).await;
+    });
+
+    let uri = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", addr.port())).unwrap();
+    let (handle, task) = PoolManager::spawn(PoolManagerConfig::new(
+        vec![uri],
+        PoolIdentity::resolve("w", None).unwrap(),
+        "x",
+    ))
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("challenge upgrade and post-clean_jobs retry must both solve promptly")
+        .unwrap();
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+}
+
+/// M11 regression test: a pool whose advertised `mining.authorize` encoding contradicts its
+/// share parser exhausts `tried_auto_encodings` and MUST immediately fail over to the backup
+/// pool instead of spinning on primary.
+#[tokio::test]
+async fn m11_exhausted_proof_encoding_mismatch_fails_over_immediately_to_backup() {
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap();
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+
+    let bad_conns = Arc::new(AtomicUsize::new(0));
+    let bc = Arc::clone(&bad_conns);
+    let bad_server = tokio::spawn(async move {
+        for idx in 0..4usize {
+            let Ok((mut sock, _)) = bad_listener.accept().await else {
+                break;
+            };
+            bc.fetch_add(1, Ordering::SeqCst);
+            let (rh, mut wh) = sock.split();
+            let mut reader = BufReader::new(rh);
+            let Some(auth) = read_json_line(&mut reader).await else {
+                continue;
+            };
+            // Contradictory pool: always advertises "zstd", yet always rejects with gunzip error!
+            write_json_line(
+                &mut wh,
+                &json!({"id": auth["id"], "result": {"authorized": true, "type": "v2", "encoding": "zstd"}, "error": null}),
+            )
+            .await;
+            write_json_line(
+                &mut wh,
+                &json!({"id": null, "method": "mining.notify", "params": {"job_id": format!("bad-enc-{idx}"), "header": "aa".repeat(76), "target": "ff".repeat(32), "clean_jobs": true}}),
+            )
+            .await;
+            if let Some(sub) = read_json_line(&mut reader).await {
+                write_json_line(
+                    &mut wh,
+                    &json!({"id": sub["id"], "result": null, "error": {"code": 20, "msg": "plain_proof gunzip failed: Z_DATA_ERROR"}}),
+                )
+                .await;
+            }
+        }
+    });
+
+    let backup_server = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = backup_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(handle_simple_pool(sock, "m11_backup_job"));
+        }
+    });
+
+    let p0 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", bad_addr.port())).unwrap();
+    let p1 = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", backup_addr.port())).unwrap();
+    let mut cfg = PoolManagerConfig::new(
+        vec![p0, p1],
+        PoolIdentity::resolve("w", None).unwrap(),
+        "x",
+    );
+    // High give_up_limit and long retry_time prove failover is IMMEDIATE once auto encodings exhaust!
+    cfg.give_up_limit = 10;
+    cfg.retry_time = Duration::from_secs(30);
+    cfg.main_pool_reconnect = Duration::ZERO;
+
+    let (handle, mgr_task) = PoolManager::spawn(cfg).unwrap();
+    let mut job_rx = handle.job_receiver();
+
+    // Connection 0 on bad pool -> submit share -> auto-switch tries gzip once -> reconnects.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "bad-enc-0")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let j0 = job_rx.borrow().clone().unwrap();
+    handle
+        .submit_share(sample_share(&j0.job_id, j0.job_generation, 0, 1))
+        .unwrap();
+
+    // Connection 1 on bad pool -> pool STILL advertises zstd and rejects with gunzip -> exhausted!
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "bad-enc-1")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let j1 = job_rx.borrow().clone().unwrap();
+    handle
+        .submit_share(sample_share(&j1.job_id, j1.job_generation, 0, 2))
+        .unwrap();
+
+    // Must fail over IMMEDIATELY to backup pool 1 (well under retry_time = 30 s)!
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "m11_backup_job")),
+    )
+    .await
+    .expect("exhausted ProofEncodingMismatch must fail over immediately to backup pool")
+    .unwrap();
+
+    assert_eq!(handle.runtime_snapshot().load().index, 1);
+    assert_eq!(bad_conns.load(Ordering::SeqCst), 2);
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+    bad_server.abort();
+    backup_server.abort();
+}
+
+/// L15 regression test: redundant `set_all_gpus_scheduled_off(false)` calls during a slow
+/// authorize handshake must NOT spuriously cancel the in-flight connection.
+#[tokio::test]
+async fn l15_redundant_schedule_false_does_not_abort_inflight_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conns = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&conns);
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        cc.fetch_add(1, Ordering::SeqCst);
+        let (rh, mut wh) = sock.split();
+        let mut reader = BufReader::new(rh);
+        let auth = read_json_line(&mut reader).await.unwrap();
+        // Hold auth response for 200 ms while caller spams set_all_gpus_scheduled_off(false).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        write_json_line(&mut wh, &json!({"id": auth["id"], "result": true, "error": null})).await;
+        write_json_line(
+            &mut wh,
+            &json!({"id": null, "method": "mining.notify", "params": {"job_id": "l15_ok", "header": "aa".repeat(76), "target": "ff".repeat(32), "clean_jobs": true}}),
+        )
+        .await;
+        while read_json_line(&mut reader).await.is_some() {}
+    });
+
+    let uri = PoolUri::parse(&format!("stratum+tcp://127.0.0.1:{}", addr.port())).unwrap();
+    let (handle, mgr_task) = PoolManager::spawn(PoolManagerConfig::new(
+        vec![uri],
+        PoolIdentity::resolve("w", None).unwrap(),
+        "x",
+    ))
+    .unwrap();
+
+    for _ in 0..8 {
+        handle.set_all_gpus_scheduled_off(false);
+        handle.set_all_gpus_paused(false);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let mut job_rx = handle.job_receiver();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        job_rx.wait_for(|j| j.as_ref().is_some_and(|x| x.job_id == "l15_ok")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        1,
+        "redundant scheduled_off=false must never abort an in-flight connect"
+    );
+
+    handle.shutdown(Duration::from_millis(50));
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+    server.abort();
+}

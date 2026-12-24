@@ -63,11 +63,67 @@ pub async fn connect_socks5(
         })?
 }
 
+/// Establishes a TCP tunnel to `target` through a SOCKS5 proxy using pre-resolved `SocketAddr`s
+/// (for example, IP addresses resolved via `DohClient` under `--dns-over-https strict`),
+/// guaranteeing zero OS `getaddrinfo` DNS lookups.
+///
+/// Never falls back to a direct connection on error.
+pub async fn connect_socks5_addrs(
+    proxy: &ProxyConfig,
+    proxy_addrs: &[SocketAddr],
+    target: &Socks5Target,
+    connect_timeout: Duration,
+) -> Result<TcpStream, NetError> {
+    if proxy_addrs.is_empty() {
+        return Err(NetError::ProxyError(format!(
+            "no resolved addresses available for proxy {}",
+            proxy.redacted_display()
+        )));
+    }
+    timeout(
+        connect_timeout,
+        connect_socks5_addrs_inner(proxy, proxy_addrs, target),
+    )
+    .await
+    .map_err(|_| {
+        NetError::ProxyError(format!(
+            "SOCKS5 connect to {} timed out after {}ms",
+            proxy.redacted_display(),
+            connect_timeout.as_millis()
+        ))
+    })?
+}
+
+async fn connect_socks5_addrs_inner(
+    proxy: &ProxyConfig,
+    proxy_addrs: &[SocketAddr],
+    target: &Socks5Target,
+) -> Result<TcpStream, NetError> {
+    let mut last_err = None;
+    for &addr in proxy_addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return socks5_handshake(stream, proxy, target).await,
+            Err(e) => {
+                last_err = Some(NetError::ProxyError(format!(
+                    "failed to connect to proxy {} ({addr}): {e}",
+                    proxy.redacted_display()
+                )));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        NetError::ProxyError(format!(
+            "no resolved addresses available for proxy {}",
+            proxy.redacted_display()
+        ))
+    }))
+}
+
 async fn connect_socks5_inner(
     proxy: &ProxyConfig,
     target: &Socks5Target,
 ) -> Result<TcpStream, NetError> {
-    let mut stream = if let Ok(ip) = proxy.host.parse::<IpAddr>() {
+    let stream = if let Ok(ip) = proxy.host.parse::<IpAddr>() {
         TcpStream::connect(SocketAddr::new(ip, proxy.port))
             .await
             .map_err(|e| {
@@ -86,6 +142,15 @@ async fn connect_socks5_inner(
                 ))
             })?
     };
+
+    socks5_handshake(stream, proxy, target).await
+}
+
+async fn socks5_handshake(
+    mut stream: TcpStream,
+    proxy: &ProxyConfig,
+    target: &Socks5Target,
+) -> Result<TcpStream, NetError> {
 
     let _ = stream.set_nodelay(true);
 

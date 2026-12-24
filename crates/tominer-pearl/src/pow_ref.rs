@@ -913,6 +913,54 @@ fn compute_const_leaf_range(
     out
 }
 
+/// Computes constant-fill leaf CVs for `[start_leaf .. end_leaf)` in parallel using Rayon and
+/// 8-wide SIMD batches, writing raw 32-byte little-endian CVs directly into `dst`.
+pub(crate) fn compute_const_leaf_range_parallel_bytes(
+    key: &[u8; 32],
+    base_fill: i8,
+    total_bytes: usize,
+    start_leaf: usize,
+    end_leaf: usize,
+    dst: &mut [u8],
+) {
+    let count = end_leaf.saturating_sub(start_leaf);
+    assert_eq!(
+        dst.len(),
+        count * 32,
+        "dst buffer length must match leaf count * 32"
+    );
+    const CHUNK_LEAVES: usize = 64;
+    let key_words = bytes_to_words_le(key);
+    let fill_word = u32::from_le_bytes([base_fill as u8; 4]);
+    let full_leaves = total_bytes / MERKLE_CHUNK_BYTES;
+
+    dst.par_chunks_mut(CHUNK_LEAVES * 32)
+        .enumerate()
+        .for_each(|(chunk_idx, out_bytes)| {
+            let chunk_start = start_leaf + chunk_idx * CHUNK_LEAVES;
+            let chunk_len = out_bytes.len() / 32;
+            let chunk_end = chunk_start + chunk_len;
+            let simd_end = chunk_end.min(full_leaves);
+
+            let mut idx = chunk_start;
+            let mut off = 0usize;
+            while idx + 8 <= simd_end {
+                let batch = blake3_keyed_const_chunk_cvs_x8(&key_words, fill_word, idx as u64);
+                for cv in &batch {
+                    out_bytes[off..off + 32].copy_from_slice(cv);
+                    off += 32;
+                }
+                idx += 8;
+            }
+            while idx < chunk_end {
+                let cv = blake3_keyed_const_chunk_cv(key, base_fill, total_bytes, idx as u64);
+                out_bytes[off..off + 32].copy_from_slice(&cv);
+                off += 32;
+                idx += 1;
+            }
+        });
+}
+
 /// Combines two 32-byte chaining values into a keyed parent CV (or final root digest).
 pub fn blake3_keyed_parent_cv(
     key: &[u8; 32],

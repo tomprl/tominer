@@ -16,6 +16,42 @@ pub const MERKLE_CHUNK_BYTES: usize = 1_024;
 /// Number of `1,024 B` chunks in the `8,192 B` zero-seed prefix region.
 pub const ZERO_SEED_CHUNKS: usize = ZERO_SEED_REGION_BYTES / MERKLE_CHUNK_BYTES;
 
+/// Log2 of the bounded GPU Merkle streaming slab leaf count (`2^19 = 524,288` leaves).
+///
+/// Each streaming slab allocates at most `16 MiB` (`leaves`) + `8 MiB` (`scratch_a`) +
+/// `4 MiB` (`scratch_b`) = `28 MiB` total GPU Merkle workspace (strictly `<= 64 MiB` even on
+/// `Gen16x12`'s `8,355,840`-leaf `B_T` matrix).
+pub const MERKLE_STREAM_SLAB_LOG2: u32 = 19;
+
+/// Maximum leaf count held in GPU memory simultaneously during streaming Merkle folding (`524,288`).
+pub const MERKLE_STREAM_SLAB_LEAVES: usize = 1usize << MERKLE_STREAM_SLAB_LOG2;
+
+/// Computes the exact peak temporary GPU Merkle workspace (bytes) allocated by
+/// [`crate::jobprep::prepare_gpu_job_with_options`] for `params` (bounded strictly `<= 28 MiB`).
+pub const fn estimate_merkle_workspace_bytes(params: &PearlMiningParams) -> u64 {
+    let a_leaves = a_leaf_count(params);
+    let b_leaves = b_leaf_count(params);
+    let max_leaves = if a_leaves > b_leaves {
+        a_leaves
+    } else {
+        b_leaves
+    };
+    let max_slab = MERKLE_STREAM_SLAB_LEAVES as u64;
+    let slab_cap = if max_leaves < max_slab {
+        max_leaves
+    } else {
+        max_slab
+    };
+    let leaves_bytes = slab_cap.saturating_mul(32);
+    let half = slab_cap.div_ceil(2);
+    let scratch_a_bytes = (if half > 0 { half } else { 1 }).saturating_mul(32);
+    let quarter = slab_cap.div_ceil(4);
+    let scratch_b_bytes = (if quarter > 0 { quarter } else { 1 }).saturating_mul(32);
+    leaves_bytes
+        .saturating_add(scratch_a_bytes)
+        .saturating_add(scratch_b_bytes)
+}
+
 /// Sole protocol-qualified rank (`rank == 128`).
 pub const PEARL_RANK: u32 = 128;
 
@@ -153,33 +189,28 @@ pub const fn estimate_vram_bytes(params: &PearlMiningParams, compact128: bool) -
     let rank = params.rank as u64;
 
     if compact128 {
-        // U_B (N * 128) + up to 4 in-flight nonce U_A slots + pair tables/schedules + bounded 64 MiB
-        // streaming Merkle workspace (48 MiB on smaller K).
+        // U_B (N * rank) + up to 4 in-flight nonce U_A slots + pair/schedule tables + exact
+        // bounded streaming GPU Merkle workspace (<= 28 MiB, active during initial bind and
+        // in-place rebind while persistent basis slots stay live) + 1 MiB hit/seed staging.
         let u_b = n.saturating_mul(rank);
         let u_a_slots = 4u64.saturating_mul(search_m).saturating_mul(rank);
-        let pair_tables = 16u64.saturating_mul(k);
-        let merkle_stream_ws = if k >= 16_384 {
-            64 * 1024 * 1024
-        } else {
-            32 * 1024 * 1024
-        };
+        let pair_tables = 64u64.saturating_mul(k);
+        let merkle_stream_ws = estimate_merkle_workspace_bytes(params);
+        let runtime_misc = 1024 * 1024;
         u_b.saturating_add(u_a_slots)
             .saturating_add(pair_tables)
             .saturating_add(merkle_stream_ws)
+            .saturating_add(runtime_misc)
     } else {
-        // Dense noise_a (search_m * K) + noise_b_t (N * K) + 2x leaf CV folding buffer + 16 MiB overhead.
+        // Dense noise_a (search_m * K) + noise_b_t (N * K) + perm buffers + exact bounded
+        // streaming GPU Merkle workspace (<= 28 MiB) + 16 MiB ping-pong/staging overhead.
         let noise_a = search_m.saturating_mul(k);
         let noise_b_t = n.saturating_mul(k);
-        let a_leaves = a_leaf_count(params);
-        let b_leaves = b_leaf_count(params);
-        let max_leaves = if a_leaves > b_leaves {
-            a_leaves
-        } else {
-            b_leaves
-        };
-        let merkle_buf = max_leaves.saturating_mul(64);
+        let perm_bufs = 16u64.saturating_mul(k);
+        let merkle_buf = estimate_merkle_workspace_bytes(params);
         noise_a
             .saturating_add(noise_b_t)
+            .saturating_add(perm_bufs)
             .saturating_add(merkle_buf)
             .saturating_add(16 * 1024 * 1024)
     }
@@ -741,5 +772,46 @@ mod tests {
         assert!(rtx2060s.config.is_strided_turing_16x8());
         assert_eq!(rtx2060s.params(), QualifiedProfile::Turing16x8.params());
         assert!(rtx2060s.estimated_vram_bytes < 200 * 1024 * 1024);
+    }
+
+    #[test]
+    fn streaming_merkle_workspace_estimate_is_strictly_bounded_at_or_below_64_mib() {
+        for profile in [
+            QualifiedProfile::DefaultArch,
+            QualifiedProfile::Gen16x12,
+            QualifiedProfile::Turing16x8,
+            QualifiedProfile::Rdna2Deep32k,
+            QualifiedProfile::Main8192,
+            QualifiedProfile::Main4096,
+            QualifiedProfile::Pad4,
+            QualifiedProfile::SelfTestCompact,
+        ] {
+            let p = profile.params();
+            let ws = estimate_merkle_workspace_bytes(&p);
+            assert!(
+                ws <= 64 * 1024 * 1024,
+                "{profile:?} merkle workspace {ws} exceeds 64 MiB"
+            );
+            assert!(
+                ws <= 28 * 1024 * 1024,
+                "{profile:?} merkle workspace {ws} exceeds 28 MiB slab ceiling"
+            );
+            assert!(estimate_vram_bytes(&p, true) >= ws);
+            assert!(estimate_vram_bytes(&p, false) >= ws);
+        }
+
+        // Even maximum PAD4 K=65536 wide geometry stays strictly bounded <= 28 MiB.
+        let extreme = PearlMiningParams {
+            m: 5_121,
+            n: 393_216,
+            k: PEARL_MAX_K,
+            rank: PEARL_RANK,
+            rows_pattern: 16,
+            cols_pattern: 12,
+        };
+        assert_eq!(
+            estimate_merkle_workspace_bytes(&extreme),
+            28 * 1024 * 1024
+        );
     }
 }

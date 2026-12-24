@@ -240,7 +240,14 @@ impl SliceExecutor {
             for (i, &w) in bound_le.iter().enumerate() {
                 bound_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
-            dev.memcpy_htod(self.bound_le_buf, &bound_bytes)?;
+            // SAFETY: `self.bound_le_buf` and `stream` are valid handles; ordering on `stream`
+            // prevents overwriting `bound_le_buf` while an earlier slice kernel is still running
+            // on a non-blocking stream, and `stream_synchronize` completes the 32-byte DMA before
+            // stack-local `bound_bytes` leaves scope.
+            unsafe {
+                dev.memcpy_htod_async(self.bound_le_buf, &bound_bytes, stream)?;
+            }
+            dev.stream_synchronize(stream)?;
             self.cached_bound_key = Some(bound_key);
         }
 

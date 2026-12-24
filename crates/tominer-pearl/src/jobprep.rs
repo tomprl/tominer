@@ -12,16 +12,20 @@ use tominer_core::protocol::{
 };
 use tominer_hal::{DeviceBuf, GpuDevice, HalError, LaunchDims, ModuleHandle, StreamHandle};
 
-use crate::params::{a_leaf_count, b_leaf_count, nonce_leaf_index, validate_params, ZERO_SEED_CHUNKS};
+use crate::params::{
+    a_leaf_count, b_leaf_count, nonce_leaf_index, validate_params, MERKLE_CHUNK_BYTES,
+    MERKLE_STREAM_SLAB_LEAVES, MERKLE_STREAM_SLAB_LOG2, ZERO_SEED_CHUNKS,
+};
 
 pub(crate) fn is_mock_device(dev: &dyn GpuDevice) -> bool {
     dev.identity().name.starts_with("Mock ")
 }
 use crate::pow_ref::{
-    blake3_keyed_chunk_cv, build_dense_const_plain_proof_with_config, compute_commitment_hash,
-    compute_const_cv_cache, compute_header_hash, derive_job_key, encode_nonce_leaf,
-    fold_merkle_tree, words_to_bytes_le, MiningConfiguration, NonceSpineCache, PeriodicPattern,
-    VerifyError, ZeroCvCache, ZeroMatrixMerkleTree,
+    blake3_keyed_chunk_cv, blake3_keyed_const_chunk_cv, blake3_keyed_parent_cv,
+    build_dense_const_plain_proof_with_config, compute_commitment_hash, compute_const_cv_cache,
+    compute_const_leaf_range_parallel_bytes, compute_header_hash, derive_job_key,
+    encode_nonce_leaf, fold_merkle_tree, merkle_level_len, words_to_bytes_le, MiningConfiguration,
+    NonceSpineCache, PeriodicPattern, VerifyError, ZeroCvCache, ZeroMatrixMerkleTree,
 };
 
 /// Maximum node count at `cut_level` downloaded to the host in compact live-mining mode (`<= 64 KiB`
@@ -821,7 +825,8 @@ pub fn prepare_gpu_job_with_options(
         dev.stream_synchronize(stream)?;
 
         if base_fill == 0 {
-            // Verify GPU `prl_jobprep_zero_cv` matches host `compute_zero_cv_cache`.
+            // Verify GPU `prl_jobprep_zero_cv` matches host `compute_zero_cv_cache` in an inner
+            // scope so these tiny scratch buffers are freed before allocating the Merkle slabs.
             let zero_cvs_guard = DeviceBufGuard::alloc(dev, ZERO_SEED_CHUNKS * 32, 64)?;
             let zero_root_guard = DeviceBufGuard::alloc(dev, 32, 64)?;
             let zero_cvs_buf = zero_cvs_guard.buf();
@@ -851,179 +856,83 @@ pub fn prepare_gpu_job_with_options(
             }
         }
 
-        // Build chunk CVs and fold `A` + `B_T` on GPU (`prl_jobprep_const_leaf_cvs` or
-        // `prl_jobprep_zero_leaf_cvs` + `prl_jobprep_merkle_level`).
+        // Build chunk CVs and fold `A` + `B_T` on GPU in bounded streaming slabs keeping peak
+        // temporary GPU Merkle workspace strictly `<= 28 MiB` (well within the `64 MiB` cap),
+        // matching `crate::params::estimate_merkle_workspace_bytes`.
         let max_leaves = a_leaves.max(b_leaves);
-        let zero_leaves_guard = DeviceBufGuard::alloc(dev, max_leaves * 32, 256)?;
-        let scratch_a_guard = DeviceBufGuard::alloc(dev, max_leaves.div_ceil(2).max(1) * 32, 256)?;
-        let scratch_b_guard = DeviceBufGuard::alloc(dev, max_leaves.div_ceil(4).max(1) * 32, 256)?;
-        let zero_leaves_buf = zero_leaves_guard.buf();
+        let slab_cap = max_leaves.clamp(1, MERKLE_STREAM_SLAB_LEAVES);
+        let slab_leaves_guard = DeviceBufGuard::alloc(dev, slab_cap * 32, 256)?;
+        let scratch_a_guard = DeviceBufGuard::alloc(dev, slab_cap.div_ceil(2).max(1) * 32, 256)?;
+        let scratch_b_guard = DeviceBufGuard::alloc(dev, slab_cap.div_ceil(4).max(1) * 32, 256)?;
+        let slab_leaves_buf = slab_leaves_guard.buf();
         let scratch_a_buf = scratch_a_guard.buf();
         let scratch_b_buf = scratch_b_guard.buf();
 
         let trees_res = (|| -> Result<(ZeroMatrixMerkleTree, ZeroMatrixMerkleTree), JobPrepError> {
             let fn_merkle = dev.get_function(jobprep_mod, "prl_jobprep_merkle_level")?;
-            let can_share_leaves = base_fill == 0
-                || (a_total_bytes % crate::params::MERKLE_CHUNK_BYTES == 0
-                    && b_total_bytes % crate::params::MERKLE_CHUNK_BYTES == 0);
-
-            if can_share_leaves {
-                if let Some(fn_const_leaf) = const_leaf_fn {
-                    launch_const_leaf_cvs(
-                        dev,
-                        fn_const_leaf,
-                        stream,
-                        k_job_buf,
-                        zero_leaves_buf,
-                        max_leaves,
-                        max_leaves * crate::params::MERKLE_CHUNK_BYTES,
-                        base_fill,
-                    )?;
-                } else {
-                    let fn_leaf = dev.get_function(jobprep_mod, "prl_jobprep_zero_leaf_cvs")?;
-                    launch_zero_leaf_cvs(dev, fn_leaf, stream, k_job_buf, zero_leaves_buf, max_leaves)?;
-                }
-                dev.stream_synchronize(stream)?;
-
-                if opts.verify_merkle_parity {
-                    // Tier-1 startup self-test ONLY: download full leaf CVs & cross-check every level.
-                    let mut all_leaf_bytes = vec![0u8; max_leaves * 32];
-                    dev.memcpy_dtoh(&mut all_leaf_bytes, zero_leaves_buf)?;
-                    let all_leaf_cvs = bytes_slice_to_cvs(&all_leaf_bytes);
-                    if base_fill != 0 {
-                        for &check_idx in &[0usize, a_leaves - 1, b_leaves - 1] {
-                            let expected_cv = crate::pow_ref::blake3_keyed_const_chunk_cv(
-                                &job_key,
-                                base_fill,
-                                max_leaves * crate::params::MERKLE_CHUNK_BYTES,
-                                check_idx as u64,
-                            );
-                            if all_leaf_cvs[check_idx] != expected_cv {
-                                return Err(JobPrepError::MerkleParity(format!(
-                                    "prl_jobprep_const_leaf_cvs leaf[{check_idx}] mismatch"
-                                )));
-                            }
-                        }
-                    }
-
-                    let a_tree = fold_tree_on_gpu(
-                        dev,
-                        fn_merkle,
-                        stream,
-                        k_job_buf,
-                        job_key,
-                        zero_leaves_buf,
-                        scratch_a_buf,
-                        scratch_b_buf,
-                        &all_leaf_cvs[..a_leaves],
-                        base_fill,
-                        a_total_bytes,
-                    )?;
-                    let b_tree = fold_tree_on_gpu(
-                        dev,
-                        fn_merkle,
-                        stream,
-                        k_job_buf,
-                        job_key,
-                        zero_leaves_buf,
-                        scratch_a_buf,
-                        scratch_b_buf,
-                        &all_leaf_cvs[..b_leaves],
-                        base_fill,
-                        b_total_bytes,
-                    )?;
-                    Ok((a_tree, b_tree))
-                } else {
-                    // Live mining path: ZERO 64-267 MiB leaf download & ZERO CPU fold_merkle_tree.
-                    let a_tree = fold_tree_on_gpu_compact(
-                        dev,
-                        fn_merkle,
-                        stream,
-                        k_job_buf,
-                        job_key,
-                        zero_leaves_buf,
-                        scratch_a_buf,
-                        scratch_b_buf,
-                        a_leaves,
-                        Some(nonce_leaf_idx),
-                        base_fill,
-                        a_total_bytes,
-                    )?;
-                    let b_tree = fold_tree_on_gpu_compact(
-                        dev,
-                        fn_merkle,
-                        stream,
-                        k_job_buf,
-                        job_key,
-                        zero_leaves_buf,
-                        scratch_a_buf,
-                        scratch_b_buf,
-                        b_leaves,
-                        None,
-                        base_fill,
-                        b_total_bytes,
-                    )?;
-                    Ok((a_tree, b_tree))
-                }
+            let fn_zero_leaf = if base_fill == 0 {
+                Some(dev.get_function(jobprep_mod, "prl_jobprep_zero_leaf_cvs")?)
             } else {
-                // Non-zero constant fill with a partial final leaf (`total_bytes % 1024 != 0`):
-                // compute exact per-matrix leaves so A and B tail truncation remain independent.
-                let fn_const_leaf = const_leaf_fn.expect("non-zero base_fill requires fn_const_leaf");
-                let build_single =
-                    |leaf_count: usize, total_bytes: usize, nonce_idx: Option<usize>| -> Result<ZeroMatrixMerkleTree, JobPrepError> {
-                        launch_const_leaf_cvs(
-                            dev,
-                            fn_const_leaf,
-                            stream,
-                            k_job_buf,
-                            zero_leaves_buf,
-                            leaf_count,
-                            total_bytes,
-                            base_fill,
-                        )?;
-                        dev.stream_synchronize(stream)?;
-                        if opts.verify_merkle_parity {
-                            let mut raw = vec![0u8; leaf_count * 32];
-                            let slice_buf = DeviceBuf {
-                                ptr: zero_leaves_buf.ptr,
-                                bytes: leaf_count * 32,
-                            };
-                            dev.memcpy_dtoh(&mut raw, slice_buf)?;
-                            let leaf_cvs = bytes_slice_to_cvs(&raw);
-                            fold_tree_on_gpu(
-                                dev,
-                                fn_merkle,
-                                stream,
-                                k_job_buf,
-                                job_key,
-                                zero_leaves_buf,
-                                scratch_a_buf,
-                                scratch_b_buf,
-                                &leaf_cvs,
-                                base_fill,
-                                total_bytes,
-                            )
-                        } else {
-                            fold_tree_on_gpu_compact(
-                                dev,
-                                fn_merkle,
-                                stream,
-                                k_job_buf,
-                                job_key,
-                                zero_leaves_buf,
-                                scratch_a_buf,
-                                scratch_b_buf,
-                                leaf_count,
-                                nonce_idx,
-                                base_fill,
-                                total_bytes,
-                            )
-                        }
-                    };
-                let a_tree = build_single(a_leaves, a_total_bytes, Some(nonce_leaf_idx))?;
-                let b_tree = build_single(b_leaves, b_total_bytes, None)?;
-                Ok((a_tree, b_tree))
-            }
+                None
+            };
+            let fn_const_leaf_range = dev
+                .get_function(jobprep_mod, "prl_jobprep_const_leaf_cvs_range")
+                .ok();
+            let can_share_leaves = base_fill == 0
+                || (a_total_bytes % MERKLE_CHUNK_BYTES == 0
+                    && b_total_bytes % MERKLE_CHUNK_BYTES == 0);
+
+            let mut merkle_ctx = StreamingMerkleGpuCtx {
+                dev,
+                stream,
+                fn_merkle,
+                fn_zero_leaf,
+                fn_const_leaf: const_leaf_fn,
+                fn_const_leaf_range,
+                k_job_buf,
+                slab_leaves_buf,
+                scratch_a_buf,
+                scratch_b_buf,
+                job_key,
+                base_fill,
+                slab_log2: MERKLE_STREAM_SLAB_LOG2 as usize,
+                cut_limit: SPARSE_TOP_LEVEL_CUT,
+                host_slab_staging: Vec::new(),
+            };
+
+            let shared_slab0_len = if can_share_leaves {
+                let first_len = max_leaves.min(slab_cap);
+                let shared_total_bytes = max_leaves.saturating_mul(MERKLE_CHUNK_BYTES);
+                if merkle_ctx.populate_slab(0, first_len, shared_total_bytes)? {
+                    dev.stream_synchronize(stream)?;
+                }
+                first_len
+            } else {
+                0
+            };
+
+            let a_tree = merkle_ctx.build_tree(
+                a_leaves,
+                a_total_bytes,
+                Some(nonce_leaf_idx),
+                shared_slab0_len,
+                opts.verify_merkle_parity,
+            )?;
+            // `a_tree` only overwrites `slab_leaves_buf` if it spanned > 1 slab or folded
+            // top levels back through `slab_leaves_buf` (which only happens when `a_leaves > slab_cap`).
+            let b_preloaded = if a_leaves <= slab_cap {
+                shared_slab0_len
+            } else {
+                0
+            };
+            let b_tree = merkle_ctx.build_tree(
+                b_leaves,
+                b_total_bytes,
+                None,
+                b_preloaded,
+                opts.verify_merkle_parity,
+            )?;
+            Ok((a_tree, b_tree))
         })();
 
         if trees_res.is_err() {
@@ -1031,7 +940,7 @@ pub fn prepare_gpu_job_with_options(
         }
         drop(scratch_b_guard);
         drop(scratch_a_guard);
-        drop(zero_leaves_guard);
+        drop(slab_leaves_guard);
         drop(tmp_k_job_guard);
 
         let (a_tree, b_tree) = trees_res?;
@@ -1234,6 +1143,499 @@ fn launch_const_leaf_cvs(
             stream,
             &mut leaf_args,
         )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_const_leaf_cvs_range(
+    dev: &dyn GpuDevice,
+    fn_const_leaf_range: tominer_hal::FunctionHandle,
+    stream: StreamHandle,
+    k_job_buf: DeviceBuf,
+    out_leaves_buf: DeviceBuf,
+    start_leaf: usize,
+    leaf_count: usize,
+    total_bytes: usize,
+    base_fill: i8,
+) -> Result<(), HalError> {
+    let mut p_k = k_job_buf.ptr;
+    let mut p_out = out_leaves_buf.ptr;
+    let mut start_l = start_leaf as u64;
+    let mut count_l = leaf_count as u64;
+    let mut total_b = total_bytes as u64;
+    let mut fill_u32 = u32::from(base_fill as u8);
+    let mut leaf_args: [*mut c_void; 6] = [
+        (&mut p_k as *mut u64).cast(),
+        (&mut p_out as *mut u64).cast(),
+        (&mut start_l as *mut u64).cast(),
+        (&mut count_l as *mut u64).cast(),
+        (&mut total_b as *mut u64).cast(),
+        (&mut fill_u32 as *mut u32).cast(),
+    ];
+    let grid_x = (leaf_count as u64).div_ceil(256).max(1) as u32;
+    // SAFETY: `leaf_args` matches `prl_jobprep_const_leaf_cvs_range(const u32*, u32*, u64, u64, u64, u32)`.
+    unsafe {
+        dev.launch_kernel(
+            fn_const_leaf_range,
+            LaunchDims::linear(grid_x, 256),
+            0,
+            stream,
+            &mut leaf_args,
+        )
+    }
+}
+
+/// Bounded streaming GPU Merkle tree folder keeping peak GPU workspace strictly
+/// `<= (1 << slab_log2) * 56 B` (`28 MiB` at default `slab_log2 = 19`).
+struct StreamingMerkleGpuCtx<'a> {
+    dev: &'a dyn GpuDevice,
+    stream: StreamHandle,
+    fn_merkle: tominer_hal::FunctionHandle,
+    fn_zero_leaf: Option<tominer_hal::FunctionHandle>,
+    fn_const_leaf: Option<tominer_hal::FunctionHandle>,
+    fn_const_leaf_range: Option<tominer_hal::FunctionHandle>,
+    k_job_buf: DeviceBuf,
+    slab_leaves_buf: DeviceBuf,
+    scratch_a_buf: DeviceBuf,
+    scratch_b_buf: DeviceBuf,
+    job_key: [u8; 32],
+    base_fill: i8,
+    slab_log2: usize,
+    cut_limit: usize,
+    host_slab_staging: Vec<u8>,
+}
+
+impl StreamingMerkleGpuCtx<'_> {
+    /// Populates `self.slab_leaves_buf` with leaf CVs for `[start_leaf .. start_leaf + slab_len)`.
+    /// Returns `true` if GPU work is pending asynchronously on `self.stream`.
+    fn populate_slab(
+        &mut self,
+        start_leaf: usize,
+        slab_len: usize,
+        total_bytes: usize,
+    ) -> Result<bool, JobPrepError> {
+        if start_leaf == 0 {
+            if let Some(fn_const) = self.fn_const_leaf {
+                launch_const_leaf_cvs(
+                    self.dev,
+                    fn_const,
+                    self.stream,
+                    self.k_job_buf,
+                    self.slab_leaves_buf,
+                    slab_len,
+                    total_bytes,
+                    self.base_fill,
+                )?;
+                return Ok(true);
+            }
+            if let Some(fn_zero) = self.fn_zero_leaf {
+                launch_zero_leaf_cvs(
+                    self.dev,
+                    fn_zero,
+                    self.stream,
+                    self.k_job_buf,
+                    self.slab_leaves_buf,
+                    slab_len,
+                )?;
+                return Ok(true);
+            }
+        } else if let Some(fn_range) = self.fn_const_leaf_range {
+            launch_const_leaf_cvs_range(
+                self.dev,
+                fn_range,
+                self.stream,
+                self.k_job_buf,
+                self.slab_leaves_buf,
+                start_leaf,
+                slab_len,
+                total_bytes,
+                self.base_fill,
+            )?;
+            return Ok(true);
+        }
+
+        // Bounded CPU Rayon SIMD fallback for slabs `>= 1` when the bundle does not ship a
+        // range-offset leaf CV kernel: hashes `[start_leaf .. start_leaf + slab_len)` into a
+        // single reusable host staging slab and uploads to GPU for `prl_jobprep_merkle_level`.
+        let byte_len = slab_len * 32;
+        if self.host_slab_staging.len() < byte_len {
+            self.host_slab_staging.resize(byte_len, 0);
+        }
+        compute_const_leaf_range_parallel_bytes(
+            &self.job_key,
+            self.base_fill,
+            total_bytes,
+            start_leaf,
+            start_leaf + slab_len,
+            &mut self.host_slab_staging[..byte_len],
+        );
+        let dst = DeviceBuf {
+            ptr: self.slab_leaves_buf.ptr,
+            bytes: byte_len,
+        };
+        // SAFETY: `dst` is a valid prefix of `self.slab_leaves_buf` and `stream_synchronize`
+        // completes the DMA before `self.host_slab_staging` is mutated or dropped.
+        unsafe {
+            self.dev
+                .memcpy_htod_async(dst, &self.host_slab_staging[..byte_len], self.stream)?;
+        }
+        self.dev.stream_synchronize(self.stream)?;
+        Ok(false)
+    }
+
+    fn build_tree(
+        &mut self,
+        leaf_count: usize,
+        total_bytes: usize,
+        nonce_leaf_idx_opt: Option<usize>,
+        preloaded_slab0_len: usize,
+        verify_merkle_parity: bool,
+    ) -> Result<ZeroMatrixMerkleTree, JobPrepError> {
+        if leaf_count < 2 {
+            return Err(JobPrepError::InvalidGeometry(
+                "Merkle tree requires >= 2 leaves".into(),
+            ));
+        }
+        if let Some(idx) = nonce_leaf_idx_opt {
+            if idx >= leaf_count {
+                return Err(JobPrepError::InvalidGeometry(format!(
+                    "nonce_leaf_idx={idx} out of bounds for leaf_count={leaf_count}"
+                )));
+            }
+        }
+
+        let slab_size = 1usize << self.slab_log2;
+
+        // Fast single-slab path when the entire matrix fits inside the bounded GPU workspace.
+        if leaf_count <= slab_size {
+            if leaf_count > preloaded_slab0_len
+                && self.populate_slab(0, leaf_count, total_bytes)?
+            {
+                self.dev.stream_synchronize(self.stream)?;
+            }
+            if verify_merkle_parity {
+                let mut raw = vec![0u8; leaf_count * 32];
+                let slice_buf = DeviceBuf {
+                    ptr: self.slab_leaves_buf.ptr,
+                    bytes: leaf_count * 32,
+                };
+                self.dev.memcpy_dtoh(&mut raw, slice_buf)?;
+                let leaf_cvs = bytes_slice_to_cvs(&raw);
+                if self.base_fill != 0 {
+                    for &check_idx in &[0usize, leaf_count - 1] {
+                        let expected_cv = blake3_keyed_const_chunk_cv(
+                            &self.job_key,
+                            self.base_fill,
+                            total_bytes,
+                            check_idx as u64,
+                        );
+                        if leaf_cvs[check_idx] != expected_cv {
+                            return Err(JobPrepError::MerkleParity(format!(
+                                "prl_jobprep_const_leaf_cvs leaf[{check_idx}] mismatch"
+                            )));
+                        }
+                    }
+                }
+                return fold_tree_on_gpu(
+                    self.dev,
+                    self.fn_merkle,
+                    self.stream,
+                    self.k_job_buf,
+                    self.job_key,
+                    self.slab_leaves_buf,
+                    self.scratch_a_buf,
+                    self.scratch_b_buf,
+                    &leaf_cvs,
+                    self.base_fill,
+                    total_bytes,
+                );
+            }
+            return fold_tree_on_gpu_compact(
+                self.dev,
+                self.fn_merkle,
+                self.stream,
+                self.k_job_buf,
+                self.job_key,
+                self.slab_leaves_buf,
+                self.scratch_a_buf,
+                self.scratch_b_buf,
+                leaf_count,
+                nonce_leaf_idx_opt,
+                self.base_fill,
+                total_bytes,
+            );
+        }
+
+        // Multi-slab bounded streaming GPU Merkle folding (`leaf_count > slab_size`).
+        // Because `slab_size = 2^slab_log2` is an exact power of two and every slab except the
+        // last has exact length `slab_size`, pairs never cross slab boundaries for any level
+        // `0 <= d < slab_fold_levels <= slab_log2`, and odd trailing nodes in the final slab
+        // promote identically to global odd trailing nodes with `is_root = false`.
+        let eff_limit = self.cut_limit.max(2);
+        let mut cut_level = 1usize;
+        while merkle_level_len(leaf_count, cut_level) > eff_limit {
+            cut_level += 1;
+        }
+        let slab_fold_levels = cut_level.min(self.slab_log2);
+        let num_slabs = leaf_count.div_ceil(slab_size);
+        let expected_mid_len = merkle_level_len(leaf_count, slab_fold_levels);
+        let mut mid_nodes: Vec<[u8; 32]> = Vec::with_capacity(expected_mid_len);
+
+        let nonce_slab_opt = nonce_leaf_idx_opt.map(|idx| idx / slab_size);
+        let mut lower_spine_siblings: Vec<Option<[u8; 32]>> = Vec::new();
+
+        for slab_idx in 0..num_slabs {
+            let start_leaf = slab_idx * slab_size;
+            let slab_len = (leaf_count - start_leaf).min(slab_size);
+            let mut needs_sync = if slab_idx == 0 && slab_len <= preloaded_slab0_len {
+                false
+            } else {
+                self.populate_slab(start_leaf, slab_len, total_bytes)?
+            };
+
+            let mut cur_len = slab_len;
+            let mut in_buf = self.slab_leaves_buf;
+            let mut out_buf = self.scratch_a_buf;
+            let mut cur_spine_idx = if Some(slab_idx) == nonce_slab_opt {
+                Some(nonce_leaf_idx_opt.unwrap() - start_leaf)
+            } else {
+                None
+            };
+
+            for _lvl in 0..slab_fold_levels {
+                if let Some(c_idx) = cur_spine_idx {
+                    let sib_opt = if c_idx % 2 == 1 {
+                        Some(c_idx - 1)
+                    } else if c_idx + 1 < cur_len {
+                        Some(c_idx + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(sib_idx) = sib_opt {
+                        if needs_sync {
+                            self.dev.stream_synchronize(self.stream)?;
+                            needs_sync = false;
+                        }
+                        let mut sib_bytes = [0u8; 32];
+                        let sib_slice = DeviceBuf {
+                            ptr: in_buf.ptr + (sib_idx as u64) * 32,
+                            bytes: 32,
+                        };
+                        self.dev.memcpy_dtoh(&mut sib_bytes, sib_slice)?;
+                        lower_spine_siblings.push(Some(sib_bytes));
+                    } else {
+                        lower_spine_siblings.push(None);
+                    }
+                    cur_spine_idx = Some(c_idx / 2);
+                }
+
+                if cur_len > 1 {
+                    debug_assert_ne!(in_buf.ptr, out_buf.ptr);
+                    launch_merkle_level(
+                        self.dev,
+                        self.fn_merkle,
+                        self.stream,
+                        self.k_job_buf,
+                        in_buf,
+                        out_buf,
+                        cur_len as u64,
+                        false,
+                    )?;
+                    needs_sync = true;
+                    in_buf = out_buf;
+                    out_buf = if in_buf.ptr == self.scratch_a_buf.ptr {
+                        self.scratch_b_buf
+                    } else {
+                        self.scratch_a_buf
+                    };
+                    cur_len = cur_len.div_ceil(2);
+                }
+            }
+
+            if needs_sync {
+                self.dev.stream_synchronize(self.stream)?;
+            }
+            let mut raw = vec![0u8; cur_len * 32];
+            let out_slice = DeviceBuf {
+                ptr: in_buf.ptr,
+                bytes: cur_len * 32,
+            };
+            self.dev.memcpy_dtoh(&mut raw, out_slice)?;
+            mid_nodes.extend(bytes_slice_to_cvs(&raw));
+        }
+
+        if mid_nodes.len() != expected_mid_len {
+            return Err(JobPrepError::MerkleParity(format!(
+                "streaming Merkle level {slab_fold_levels} produced {} nodes, expected {expected_mid_len}",
+                mid_nodes.len()
+            )));
+        }
+
+        // If `cut_level > slab_fold_levels` (only possible for > 1 TiB matrices or small test
+        // slab sizes), fold `mid_nodes` up to `cut_level`, extending `lower_spine_siblings`.
+        let mut cut_nodes = mid_nodes;
+        if slab_fold_levels < cut_level {
+            let mut c_idx_opt = nonce_leaf_idx_opt.map(|idx| idx >> slab_fold_levels);
+            for _lvl in slab_fold_levels..cut_level {
+                if let Some(c_idx) = c_idx_opt {
+                    let sib = if c_idx % 2 == 1 {
+                        Some(cut_nodes[c_idx - 1])
+                    } else if c_idx + 1 < cut_nodes.len() {
+                        Some(cut_nodes[c_idx + 1])
+                    } else {
+                        None
+                    };
+                    lower_spine_siblings.push(sib);
+                    c_idx_opt = Some(c_idx / 2);
+                }
+                let mut next = Vec::with_capacity(cut_nodes.len().div_ceil(2));
+                for pair in cut_nodes.chunks(2) {
+                    if pair.len() == 2 {
+                        next.push(blake3_keyed_parent_cv(
+                            &self.job_key,
+                            &pair[0],
+                            &pair[1],
+                            false,
+                        ));
+                    } else {
+                        next.push(pair[0]);
+                    }
+                }
+                cut_nodes = next;
+            }
+        }
+
+        // Fold `cut_nodes` (`2 <= len <= cut_limit`) up to root on GPU using the existing bounded
+        // workspace (or directly in memory if `cut_nodes.len() > slab_size`, e.g. tiny test slab).
+        let top_levels = if cut_nodes.len() <= slab_size && cut_nodes.len() >= 2 {
+            self.fold_cut_nodes_on_gpu(cut_nodes)?
+        } else {
+            fold_merkle_tree(&self.job_key, &cut_nodes)
+        };
+
+        let spine = if let Some(orig_leaf_idx) = nonce_leaf_idx_opt {
+            let mut siblings = lower_spine_siblings;
+            let mut c_idx = orig_leaf_idx >> cut_level;
+            for level_vec in top_levels.iter().take(top_levels.len().saturating_sub(1)) {
+                let sib = if c_idx % 2 == 1 {
+                    Some(level_vec[c_idx - 1])
+                } else if c_idx + 1 < level_vec.len() {
+                    Some(level_vec[c_idx + 1])
+                } else {
+                    None
+                };
+                siblings.push(sib);
+                c_idx /= 2;
+            }
+            Some(NonceSpineCache {
+                key: self.job_key,
+                total_leaves: leaf_count,
+                leaf_idx: orig_leaf_idx,
+                unpatched_root: top_levels
+                    .last()
+                    .and_then(|l| l.first())
+                    .copied()
+                    .unwrap_or([0u8; 32]),
+                siblings,
+            })
+        } else {
+            None
+        };
+
+        let tree = ZeroMatrixMerkleTree::from_top_levels_and_spine_with_fill(
+            self.job_key,
+            leaf_count,
+            cut_level,
+            top_levels,
+            spine,
+            self.base_fill,
+            total_bytes,
+        )
+        .map_err(JobPrepError::InvalidGeometry)?;
+
+        if verify_merkle_parity {
+            let expected = ZeroMatrixMerkleTree::build_const_tree_compact(
+                self.job_key,
+                leaf_count,
+                self.base_fill,
+                total_bytes,
+                self.cut_limit,
+                nonce_leaf_idx_opt,
+            )
+            .map_err(JobPrepError::InvalidGeometry)?;
+            if tree.root() != expected.root()
+                || tree.levels != expected.levels
+                || tree.nonce_spine() != expected.nonce_spine()
+            {
+                return Err(JobPrepError::MerkleParity(format!(
+                    "streaming GPU Merkle parity mismatch for leaves={leaf_count}: GPU root {} != CPU {}",
+                    hex::encode(tree.root()),
+                    hex::encode(expected.root())
+                )));
+            }
+        }
+
+        Ok(tree)
+    }
+
+    fn fold_cut_nodes_on_gpu(
+        &mut self,
+        cut_nodes: Vec<[u8; 32]>,
+    ) -> Result<Vec<Vec<[u8; 32]>>, JobPrepError> {
+        let mut cut_bytes = Vec::with_capacity(cut_nodes.len() * 32);
+        for cv in &cut_nodes {
+            cut_bytes.extend_from_slice(cv);
+        }
+        let dst = DeviceBuf {
+            ptr: self.slab_leaves_buf.ptr,
+            bytes: cut_bytes.len(),
+        };
+        // SAFETY: `dst` is a valid prefix of `self.slab_leaves_buf` and `stream_synchronize`
+        // completes the upload before `cut_bytes` is dropped.
+        unsafe {
+            self.dev
+                .memcpy_htod_async(dst, &cut_bytes, self.stream)?;
+        }
+        self.dev.stream_synchronize(self.stream)?;
+
+        let mut cur_len = cut_nodes.len();
+        let mut top_levels = vec![cut_nodes];
+        let mut in_buf = self.slab_leaves_buf;
+        let mut out_buf = self.scratch_a_buf;
+
+        while cur_len >= 2 {
+            let is_root = cur_len == 2;
+            debug_assert_ne!(in_buf.ptr, out_buf.ptr);
+            launch_merkle_level(
+                self.dev,
+                self.fn_merkle,
+                self.stream,
+                self.k_job_buf,
+                in_buf,
+                out_buf,
+                cur_len as u64,
+                is_root,
+            )?;
+            let next_len = cur_len.div_ceil(2);
+            self.dev.stream_synchronize(self.stream)?;
+            let mut raw = vec![0u8; next_len * 32];
+            let out_slice = DeviceBuf {
+                ptr: out_buf.ptr,
+                bytes: next_len * 32,
+            };
+            self.dev.memcpy_dtoh(&mut raw, out_slice)?;
+            top_levels.push(bytes_slice_to_cvs(&raw));
+
+            in_buf = out_buf;
+            out_buf = if in_buf.ptr == self.scratch_a_buf.ptr {
+                self.scratch_b_buf
+            } else {
+                self.scratch_a_buf
+            };
+            cur_len = next_len;
+        }
+
+        Ok(top_levels)
     }
 }
 
@@ -1978,5 +2380,683 @@ mod tests {
         rec.memcpy_dtoh(&mut dev_seed, job.a_noise_seed_buf).unwrap();
         assert_eq!(dev_seed, seed);
         job.free_all(&rec);
+    }
+
+    /// Non-mock simulated GPU device executing `prl_jobprep_*` Merkle kernels on real byte-addressed
+    /// allocations while recording exact live and peak VRAM bytes.
+    struct SimMerkleGpuDevice {
+        id: tominer_hal::GpuIdentity,
+        expose_range_kernel: bool,
+        state: std::sync::Mutex<SimGpuMem>,
+    }
+
+    struct SimGpuMem {
+        next_ptr: u64,
+        allocs: std::collections::BTreeMap<u64, Vec<u8>>,
+        current_bytes: usize,
+        peak_bytes: usize,
+        merkle_launches: usize,
+        range_launches: usize,
+    }
+
+    impl SimMerkleGpuDevice {
+        fn new(expose_range_kernel: bool) -> Self {
+            use tominer_hal::{ComputeBackend, MockBackend};
+            let backend = MockBackend::single_rx6700xt();
+            let mut id = backend.enumerate_devices().unwrap()[0].clone();
+            id.name = "Simulated Merkle GPU".into();
+            Self {
+                id,
+                expose_range_kernel,
+                state: std::sync::Mutex::new(SimGpuMem {
+                    next_ptr: 0x1000_0000,
+                    allocs: std::collections::BTreeMap::new(),
+                    current_bytes: 0,
+                    peak_bytes: 0,
+                    merkle_launches: 0,
+                    range_launches: 0,
+                }),
+            }
+        }
+
+        fn reset_peak_to_current(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.peak_bytes = st.current_bytes;
+        }
+
+        fn peak_bytes(&self) -> usize {
+            self.state.lock().unwrap().peak_bytes
+        }
+
+        fn current_bytes(&self) -> usize {
+            self.state.lock().unwrap().current_bytes
+        }
+
+        fn merkle_launches(&self) -> usize {
+            self.state.lock().unwrap().merkle_launches
+        }
+
+        fn range_launches(&self) -> usize {
+            self.state.lock().unwrap().range_launches
+        }
+
+        fn read_slice(mem: &SimGpuMem, ptr: u64, len: usize) -> Vec<u8> {
+            let (&base, buf) = mem
+                .allocs
+                .range(..=ptr)
+                .next_back()
+                .expect("valid device ptr");
+            let off = (ptr - base) as usize;
+            buf[off..off + len].to_vec()
+        }
+
+        fn write_slice(mem: &mut SimGpuMem, ptr: u64, data: &[u8]) {
+            let (&base, buf) = mem
+                .allocs
+                .range_mut(..=ptr)
+                .next_back()
+                .expect("valid device ptr");
+            let off = (ptr - base) as usize;
+            buf[off..off + data.len()].copy_from_slice(data);
+        }
+    }
+
+    const FN_ZERO_CV: u64 = 1;
+    const FN_ZERO_LEAF_CVS: u64 = 2;
+    const FN_CONST_LEAF_CVS: u64 = 3;
+    const FN_CONST_LEAF_CVS_RANGE: u64 = 4;
+    const FN_MERKLE_LEVEL: u64 = 5;
+    const FN_GEN_PERM: u64 = 6;
+    const FN_EXPAND_NOISE: u64 = 7;
+
+    impl GpuDevice for SimMerkleGpuDevice {
+        fn identity(&self) -> &tominer_hal::GpuIdentity {
+            &self.id
+        }
+        fn make_current(&self) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn free_and_total_vram(&self) -> Result<(u64, u64), HalError> {
+            let used = self.current_bytes() as u64;
+            let total: u64 = 12 * 1024 * 1024 * 1024;
+            Ok((total.saturating_sub(used), total))
+        }
+        fn alloc_device(&self, bytes: usize, _align: usize) -> Result<DeviceBuf, HalError> {
+            let mut st = self.state.lock().unwrap();
+            let ptr = st.next_ptr;
+            // Leave generous address spacing between allocations so ptr lookup is exact.
+            let step = (bytes as u64).max(4096).next_multiple_of(4096) + 4096;
+            st.next_ptr = st.next_ptr.checked_add(step).expect("sim addr overflow");
+            st.allocs.insert(ptr, vec![0u8; bytes]);
+            st.current_bytes += bytes;
+            if st.current_bytes > st.peak_bytes {
+                st.peak_bytes = st.current_bytes;
+            }
+            Ok(DeviceBuf { ptr, bytes })
+        }
+        unsafe fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> {
+            let mut st = self.state.lock().unwrap();
+            if let Some(removed) = st.allocs.remove(&buf.ptr) {
+                st.current_bytes = st.current_bytes.saturating_sub(removed.len());
+            }
+            Ok(())
+        }
+        fn alloc_pinned_mapped(&self, _bytes: usize) -> Result<tominer_hal::PinnedBuf, HalError> {
+            Err(HalError::InvalidArg("sim".into()))
+        }
+        unsafe fn free_pinned_mapped(&self, _buf: tominer_hal::PinnedBuf) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn memcpy_htod(&self, dst: DeviceBuf, src: &[u8]) -> Result<(), HalError> {
+            if src.len() > dst.bytes {
+                return Err(HalError::InvalidArg("htod overflow".into()));
+            }
+            let mut st = self.state.lock().unwrap();
+            Self::write_slice(&mut st, dst.ptr, src);
+            Ok(())
+        }
+        fn memcpy_dtoh(&self, dst: &mut [u8], src: DeviceBuf) -> Result<(), HalError> {
+            if dst.len() > src.bytes {
+                return Err(HalError::InvalidArg("dtoh overflow".into()));
+            }
+            let st = self.state.lock().unwrap();
+            let data = Self::read_slice(&st, src.ptr, dst.len());
+            dst.copy_from_slice(&data);
+            Ok(())
+        }
+        unsafe fn memcpy_htod_async(
+            &self,
+            dst: DeviceBuf,
+            src: &[u8],
+            _stream: StreamHandle,
+        ) -> Result<(), HalError> {
+            self.memcpy_htod(dst, src)
+        }
+        unsafe fn memcpy_dtoh_async(
+            &self,
+            dst: &mut [u8],
+            src: DeviceBuf,
+            _stream: StreamHandle,
+        ) -> Result<(), HalError> {
+            self.memcpy_dtoh(dst, src)
+        }
+        fn memset_d32_async(
+            &self,
+            _dst: DeviceBuf,
+            _value: u32,
+            _count: usize,
+            _stream: StreamHandle,
+        ) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn load_module_bytes(&self, _code_obj: &[u8]) -> Result<ModuleHandle, HalError> {
+            Ok(ModuleHandle(1))
+        }
+        unsafe fn unload_module(&self, _module: ModuleHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn get_function(
+            &self,
+            _module: ModuleHandle,
+            name: &str,
+        ) -> Result<tominer_hal::FunctionHandle, HalError> {
+            match name {
+                "prl_jobprep_zero_cv" => Ok(tominer_hal::FunctionHandle(FN_ZERO_CV)),
+                "prl_jobprep_zero_leaf_cvs" => Ok(tominer_hal::FunctionHandle(FN_ZERO_LEAF_CVS)),
+                "prl_jobprep_const_leaf_cvs" => Ok(tominer_hal::FunctionHandle(FN_CONST_LEAF_CVS)),
+                "prl_jobprep_const_leaf_cvs_range" if self.expose_range_kernel => {
+                    Ok(tominer_hal::FunctionHandle(FN_CONST_LEAF_CVS_RANGE))
+                }
+                "prl_jobprep_merkle_level" => Ok(tominer_hal::FunctionHandle(FN_MERKLE_LEVEL)),
+                "prl_jobprep_gen_perm" => Ok(tominer_hal::FunctionHandle(FN_GEN_PERM)),
+                "prl_jobprep_expand_noise" => Ok(tominer_hal::FunctionHandle(FN_EXPAND_NOISE)),
+                other => Err(HalError::InvalidArg(format!("symbol not found: {other}"))),
+            }
+        }
+        unsafe fn launch_kernel(
+            &self,
+            func: tominer_hal::FunctionHandle,
+            _dims: LaunchDims,
+            _shared_mem_bytes: u32,
+            _stream: StreamHandle,
+            args: &mut [*mut c_void],
+        ) -> Result<(), HalError> {
+            use rayon::prelude::*;
+            let mut st = self.state.lock().unwrap();
+            match func.0 {
+                FN_ZERO_CV => {
+                    let p_k = *(args[0] as *const u64);
+                    let p_cvs = *(args[1] as *const u64);
+                    let p_root = *(args[2] as *const u64);
+                    let key: [u8; 32] = Self::read_slice(&st, p_k, 32).try_into().unwrap();
+                    let cache = compute_const_cv_cache(&key, 0);
+                    let mut flat = Vec::with_capacity(ZERO_SEED_CHUNKS * 32);
+                    for cv in &cache.leaf_cvs {
+                        flat.extend_from_slice(cv);
+                    }
+                    Self::write_slice(&mut st, p_cvs, &flat);
+                    Self::write_slice(&mut st, p_root, &cache.subtree_root);
+                }
+                FN_ZERO_LEAF_CVS => {
+                    let p_k = *(args[0] as *const u64);
+                    let p_out = *(args[1] as *const u64);
+                    let total_leaves = *(args[2] as *const u64) as usize;
+                    let key: [u8; 32] = Self::read_slice(&st, p_k, 32).try_into().unwrap();
+                    let mut out = vec![0u8; total_leaves * 32];
+                    compute_const_leaf_range_parallel_bytes(
+                        &key,
+                        0,
+                        total_leaves * MERKLE_CHUNK_BYTES,
+                        0,
+                        total_leaves,
+                        &mut out,
+                    );
+                    Self::write_slice(&mut st, p_out, &out);
+                }
+                FN_CONST_LEAF_CVS => {
+                    let p_k = *(args[0] as *const u64);
+                    let p_out = *(args[1] as *const u64);
+                    let total_leaves = *(args[2] as *const u64) as usize;
+                    let total_bytes = *(args[3] as *const u64) as usize;
+                    let fill_u32 = *(args[4] as *const u32);
+                    let key: [u8; 32] = Self::read_slice(&st, p_k, 32).try_into().unwrap();
+                    let mut out = vec![0u8; total_leaves * 32];
+                    compute_const_leaf_range_parallel_bytes(
+                        &key,
+                        (fill_u32 & 0xFF) as u8 as i8,
+                        total_bytes,
+                        0,
+                        total_leaves,
+                        &mut out,
+                    );
+                    Self::write_slice(&mut st, p_out, &out);
+                }
+                FN_CONST_LEAF_CVS_RANGE => {
+                    st.range_launches += 1;
+                    let p_k = *(args[0] as *const u64);
+                    let p_out = *(args[1] as *const u64);
+                    let start_leaf = *(args[2] as *const u64) as usize;
+                    let leaf_count = *(args[3] as *const u64) as usize;
+                    let total_bytes = *(args[4] as *const u64) as usize;
+                    let fill_u32 = *(args[5] as *const u32);
+                    let key: [u8; 32] = Self::read_slice(&st, p_k, 32).try_into().unwrap();
+                    let mut out = vec![0u8; leaf_count * 32];
+                    compute_const_leaf_range_parallel_bytes(
+                        &key,
+                        (fill_u32 & 0xFF) as u8 as i8,
+                        total_bytes,
+                        start_leaf,
+                        start_leaf + leaf_count,
+                        &mut out,
+                    );
+                    Self::write_slice(&mut st, p_out, &out);
+                }
+                FN_MERKLE_LEVEL => {
+                    st.merkle_launches += 1;
+                    let p_k = *(args[0] as *const u64);
+                    let p_in = *(args[1] as *const u64);
+                    let p_out = *(args[2] as *const u64);
+                    let in_count = *(args[3] as *const u64) as usize;
+                    let is_root = *(args[4] as *const u32) != 0;
+                    let key: [u8; 32] = Self::read_slice(&st, p_k, 32).try_into().unwrap();
+                    let in_raw = Self::read_slice(&st, p_in, in_count * 32);
+                    let out_count = in_count.div_ceil(2);
+                    let mut out = vec![0u8; out_count * 32];
+                    out.par_chunks_mut(32).enumerate().for_each(|(i, dst)| {
+                        let left_off = (i * 2) * 32;
+                        let left: [u8; 32] = in_raw[left_off..left_off + 32].try_into().unwrap();
+                        if i * 2 + 1 < in_count {
+                            let right_off = (i * 2 + 1) * 32;
+                            let right: [u8; 32] =
+                                in_raw[right_off..right_off + 32].try_into().unwrap();
+                            let parent = blake3_keyed_parent_cv(&key, &left, &right, is_root);
+                            dst.copy_from_slice(&parent);
+                        } else {
+                            dst.copy_from_slice(&left);
+                        }
+                    });
+                    Self::write_slice(&mut st, p_out, &out);
+                }
+                FN_GEN_PERM | FN_EXPAND_NOISE => {}
+                other => return Err(HalError::InvalidArg(format!("unknown sim fn {other}"))),
+            }
+            Ok(())
+        }
+        fn create_stream(&self, _priority: tominer_hal::StreamPriority) -> Result<StreamHandle, HalError> {
+            Ok(StreamHandle(1))
+        }
+        unsafe fn destroy_stream(&self, _stream: StreamHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn stream_synchronize(&self, _stream: StreamHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn stream_wait_event(&self, _stream: StreamHandle, _event: tominer_hal::EventHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn device_synchronize(&self) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn create_event(&self, _blocking: bool) -> Result<tominer_hal::EventHandle, HalError> {
+            Ok(tominer_hal::EventHandle(1))
+        }
+        unsafe fn destroy_event(&self, _event: tominer_hal::EventHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn event_record(&self, _event: tominer_hal::EventHandle, _stream: StreamHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn event_query(&self, _event: tominer_hal::EventHandle) -> Result<bool, HalError> {
+            Ok(true)
+        }
+        fn event_synchronize(&self, _event: tominer_hal::EventHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn configure_l2_persistence(&self, _stream: StreamHandle, _base_ptr: u64, _bytes: usize, _hit_ratio: f32) -> Result<usize, HalError> {
+            Ok(0)
+        }
+        fn reset_l2_persistence(&self, _stream: StreamHandle) -> Result<(), HalError> {
+            Ok(())
+        }
+        fn probe_loaded_clocks(&self, _stream: StreamHandle) -> Result<tominer_hal::MemoryClockSnapshot, HalError> {
+            Ok(tominer_hal::MemoryClockSnapshot::default())
+        }
+        fn load_lane(&self, _bundle: &tominer_hal::VerifiedBundle, _clock: tominer_hal::MemoryClockSnapshot, _override_profile: Option<tominer_hal::LaneProfile>) -> Result<Box<dyn tominer_hal::CompiledLane>, HalError> {
+            Err(HalError::InvalidArg("sim".into()))
+        }
+        fn vram_quarantine(&self) -> &dyn tominer_hal::VramQuarantine {
+            unreachable!("not used in jobprep tests")
+        }
+        fn create_event_sync(&self, _policy: tominer_hal::SyncPolicy) -> Result<Box<dyn tominer_hal::EventSync>, HalError> {
+            Err(HalError::InvalidArg("sim".into()))
+        }
+    }
+
+    #[test]
+    fn streaming_merkle_slab_boundary_cases_match_full_cpu_pow_ref() {
+        use crate::pow_ref::verify_merkle_proof;
+
+        let dev = SimMerkleGpuDevice::new(false);
+        let stream = dev.create_stream(tominer_hal::StreamPriority::Low).unwrap();
+        let mod_h = dev.load_module_bytes(&[]).unwrap();
+        let fn_merkle = dev.get_function(mod_h, "prl_jobprep_merkle_level").unwrap();
+        let fn_zero = dev.get_function(mod_h, "prl_jobprep_zero_leaf_cvs").unwrap();
+        let fn_const = dev.get_function(mod_h, "prl_jobprep_const_leaf_cvs").unwrap();
+
+        let job_key = *blake3::hash(b"h2-streaming-slab-boundary-test").as_bytes();
+        let k_job_buf = dev.alloc_device(32, 64).unwrap();
+        dev.memcpy_htod(k_job_buf, &job_key).unwrap();
+
+        let slab_log2 = 4usize; // 16 leaves per slab to exercise every boundary exhaustively
+        let slab_cap = 1usize << slab_log2;
+        let slab_buf = dev.alloc_device(slab_cap * 32, 256).unwrap();
+        let scratch_a = dev.alloc_device(slab_cap.div_ceil(2) * 32, 256).unwrap();
+        let scratch_b = dev.alloc_device(slab_cap.div_ceil(4) * 32, 256).unwrap();
+
+        for (base_fill, partial_tail) in [(0i8, 0usize), (63i8, 0usize), (63i8, 137usize)] {
+            for cut_limit in [4usize, 8usize] {
+                for &leaf_count in &[17usize, 18, 19, 31, 32, 33, 65, 130] {
+                    let total_bytes = leaf_count * MERKLE_CHUNK_BYTES - partial_tail;
+                    let cpu_full = ZeroMatrixMerkleTree::build_const_tree(
+                        job_key,
+                        leaf_count,
+                        base_fill,
+                        total_bytes,
+                    );
+                    for &nonce_idx in &[0usize, leaf_count / 2, leaf_count - 1] {
+                        let mut ctx = StreamingMerkleGpuCtx {
+                            dev: &dev,
+                            stream,
+                            fn_merkle,
+                            fn_zero_leaf: (base_fill == 0).then_some(fn_zero),
+                            fn_const_leaf: (base_fill != 0).then_some(fn_const),
+                            fn_const_leaf_range: None,
+                            k_job_buf,
+                            slab_leaves_buf: slab_buf,
+                            scratch_a_buf: scratch_a,
+                            scratch_b_buf: scratch_b,
+                            job_key,
+                            base_fill,
+                            slab_log2,
+                            cut_limit,
+                            host_slab_staging: Vec::new(),
+                        };
+                        let gpu_tree = ctx
+                            .build_tree(leaf_count, total_bytes, Some(nonce_idx), 0, true)
+                            .expect("streaming GPU Merkle build_tree must match CPU parity");
+                        assert_eq!(gpu_tree.root(), cpu_full.root());
+
+                        let nonce_data = encode_nonce_leaf(0xDEAD_BEEF_CAFE_0000 | nonce_idx as u64);
+                        let nonce_cv =
+                            blake3_keyed_chunk_cv(&job_key, &nonce_data, nonce_idx as u64);
+                        assert_eq!(
+                            gpu_tree.root_with_patched_leaf(nonce_idx, nonce_cv),
+                            cpu_full.root_with_patched_leaf(nonce_idx, nonce_cv),
+                            "patched root mismatch leaves={leaf_count} nonce_idx={nonce_idx} fill={base_fill} tail={partial_tail}"
+                        );
+
+                        let open_indices = vec![0, (leaf_count / 3).min(leaf_count - 1), leaf_count - 1];
+                        let p_gpu = gpu_tree.open_multileaf_proof(
+                            &open_indices,
+                            Some((nonce_idx, nonce_cv, nonce_data)),
+                        );
+                        let p_cpu = cpu_full.open_multileaf_proof(
+                            &open_indices,
+                            Some((nonce_idx, nonce_cv, nonce_data)),
+                        );
+                        assert_eq!(p_gpu, p_cpu);
+                        verify_merkle_proof(&job_key, &p_gpu, "sim").unwrap();
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let _ = dev.free_device(scratch_b);
+            let _ = dev.free_device(scratch_a);
+            let _ = dev.free_device(slab_buf);
+            let _ = dev.free_device(k_job_buf);
+        }
+    }
+
+    #[test]
+    fn h2_streaming_gpu_jobprep_bounds_vram_under_64_mib_and_matches_cpu_pow_ref() {
+        use crate::params::{estimate_merkle_workspace_bytes, estimate_vram_bytes};
+        use crate::pow_ref::verify_merkle_proof;
+        use tominer_core::protocol::PearlMiningConfig;
+
+        let mut header = [0x42u8; 76];
+        header[..4].copy_from_slice(&0x2000_0003u32.to_le_bytes());
+
+        // Multi-slab geometries (> MERKLE_STREAM_SLAB_LEAVES = 524,288 leaves -> 2 full slabs)
+        // plus DefaultArch (131,072 leaves -> 1 slab), exercising real BLAKE3 cryptographic parity
+        // across Gen16x12 strided 16x12, RDNA2 strided 8x16, and DefaultArch (both base_fill=0 and
+        // base_fill=+63, initial bind and in-place rebind, with and without optional range kernel).
+        let multi_slab_16x12 = PearlMiningConfig::with_strided_16x12(PearlMiningParams {
+            m: 5_121,
+            n: 16_896, // 16_896 * 32_768 / 1024 = 540,672 leaves (> 524,288 -> 2 slabs), % 384 == 0
+            k: 32_768,
+            rank: 128,
+            rows_pattern: 16,
+            cols_pattern: 12,
+        });
+        let multi_slab_8x16 = PearlMiningConfig::with_strided_rdna2_8x16(PearlMiningParams {
+            m: 4_097,
+            n: 16_640, // 16_640 * 32_768 / 1024 = 532,480 leaves (> 524,288 -> 2 slabs), % 256 == 0
+            k: 32_768,
+            rank: 128,
+            rows_pattern: 8,
+            cols_pattern: 16,
+        });
+        let default_arch = QualifiedProfile::DefaultArch.mining_config();
+
+        for (expose_range, cases) in [
+            (
+                false,
+                vec![
+                    ("DefaultArch/fill0", default_arch.clone(), false, true, false),
+                    ("DefaultArch/fill63", default_arch.clone(), false, true, true),
+                    ("Gen8x16/fill0", multi_slab_8x16.clone(), false, true, false),
+                    ("Gen8x16/fill63", multi_slab_8x16.clone(), false, true, true),
+                    ("Gen16x12/fill63", multi_slab_16x12.clone(), true, false, false),
+                ],
+            ),
+            (
+                true,
+                vec![("Gen16x12/fill63-range", multi_slab_16x12.clone(), true, false, false)],
+            ),
+        ] {
+            let dev = SimMerkleGpuDevice::new(expose_range);
+            let stream = dev.create_stream(tominer_hal::StreamPriority::Low).unwrap();
+            let mod_h = dev.load_module_bytes(&[]).unwrap();
+
+            for (label, cfg, compact128, basis_only, use_base_fill_63) in cases {
+                let params = cfg.params;
+
+                // Simulate persistent basis buffers resident across initial bind + in-place rebind.
+                let persistent_bytes = (params.n as usize) * (params.rank as usize)
+                    + 4 * (params.search_m() as usize) * (params.rank as usize);
+                let persistent_buf = dev.alloc_device(persistent_bytes, 256).unwrap();
+
+                for rebind_round in 0..2u8 {
+                    header[75] = rebind_round;
+                    dev.reset_peak_to_current();
+                    let base_live = dev.current_bytes();
+
+                    // Round 1 enables `verify_merkle_parity: true` to cross-check streaming GPU
+                    // folding against CPU `pow_ref` directly inside `prepare_gpu_job_with_options`.
+                    let gpu_job = prepare_gpu_job_with_options(
+                        &dev,
+                        mod_h,
+                        stream,
+                        &header,
+                        params,
+                        JobPrepOptions {
+                            cert_version: 3,
+                            verify_merkle_parity: rebind_round == 1,
+                            rows_pattern_spec: cfg.rows_pattern_spec.clone(),
+                            cols_pattern_spec: cfg.cols_pattern_spec.clone(),
+                            compact128,
+                            basis_only,
+                            use_base_fill_63,
+                        },
+                    )
+                    .expect("streaming GPU jobprep");
+
+                    let merkle_peak = dev.peak_bytes() - base_live;
+                    let expected_ws = estimate_merkle_workspace_bytes(&params) as usize;
+                    assert!(
+                        merkle_peak <= 64 * 1024 * 1024,
+                        "{label} round={rebind_round} peak Merkle VRAM {merkle_peak} > 64 MiB"
+                    );
+                    assert_eq!(
+                        merkle_peak,
+                        expected_ws + 32,
+                        "{label} round={rebind_round} peak Merkle VRAM must match estimate_merkle_workspace_bytes + 32 B"
+                    );
+                    assert!(
+                        dev.peak_bytes() as u64 <= estimate_vram_bytes(&params, true),
+                        "{label} total peak {} exceeded estimate_vram_bytes {}",
+                        dev.peak_bytes(),
+                        estimate_vram_bytes(&params, true)
+                    );
+                    assert_eq!(
+                        dev.current_bytes(),
+                        base_live,
+                        "temporary Merkle workspace must be fully freed before returning"
+                    );
+
+                    let nonce = 12345u64 + u64::from(rebind_round);
+                    let proof = gpu_job.open_plain_proof(nonce, 0, 0).expect("open_plain_proof");
+                    verify_merkle_proof(&gpu_job.job_key, &proof.a.proof, "A").unwrap();
+                    verify_merkle_proof(&gpu_job.job_key, &proof.bt.proof, "B").unwrap();
+
+                    gpu_job.free_all(&dev);
+                }
+
+                unsafe {
+                    let _ = dev.free_device(persistent_buf);
+                }
+                assert_eq!(dev.current_bytes(), 0);
+            }
+
+            assert!(dev.merkle_launches() > 0);
+            if expose_range {
+                assert!(
+                    dev.range_launches() > 0,
+                    "optional prl_jobprep_const_leaf_cvs_range must be used when exported"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn h2_full_gen16x12_16slab_allocation_never_exceeds_28_mib_merkle_workspace() {
+        use crate::params::{estimate_merkle_workspace_bytes, estimate_vram_bytes};
+
+        // Fast no-op compute device that strictly tracks real GPU allocations across all 16
+        // slabs of full mainnet Gen16x12 (`8,355,840` leaves, previously 446.25 MiB!) during
+        // both initial bind and in-place rebind while persistent U_B + U_A slots remain live.
+        struct AllocOnlyRangeGpu {
+            inner: SimMerkleGpuDevice,
+        }
+
+        impl GpuDevice for AllocOnlyRangeGpu {
+            fn identity(&self) -> &tominer_hal::GpuIdentity { self.inner.identity() }
+            fn make_current(&self) -> Result<(), HalError> { self.inner.make_current() }
+            fn free_and_total_vram(&self) -> Result<(u64, u64), HalError> { self.inner.free_and_total_vram() }
+            fn alloc_device(&self, bytes: usize, align: usize) -> Result<DeviceBuf, HalError> { self.inner.alloc_device(bytes, align) }
+            unsafe fn free_device(&self, buf: DeviceBuf) -> Result<(), HalError> { unsafe { self.inner.free_device(buf) } }
+            fn alloc_pinned_mapped(&self, bytes: usize) -> Result<tominer_hal::PinnedBuf, HalError> { self.inner.alloc_pinned_mapped(bytes) }
+            unsafe fn free_pinned_mapped(&self, buf: tominer_hal::PinnedBuf) -> Result<(), HalError> { unsafe { self.inner.free_pinned_mapped(buf) } }
+            fn memcpy_htod(&self, dst: DeviceBuf, src: &[u8]) -> Result<(), HalError> { self.inner.memcpy_htod(dst, src) }
+            fn memcpy_dtoh(&self, dst: &mut [u8], src: DeviceBuf) -> Result<(), HalError> { self.inner.memcpy_dtoh(dst, src) }
+            unsafe fn memcpy_htod_async(&self, dst: DeviceBuf, src: &[u8], s: StreamHandle) -> Result<(), HalError> { unsafe { self.inner.memcpy_htod_async(dst, src, s) } }
+            unsafe fn memcpy_dtoh_async(&self, dst: &mut [u8], src: DeviceBuf, s: StreamHandle) -> Result<(), HalError> { unsafe { self.inner.memcpy_dtoh_async(dst, src, s) } }
+            fn memset_d32_async(&self, dst: DeviceBuf, v: u32, c: usize, s: StreamHandle) -> Result<(), HalError> { self.inner.memset_d32_async(dst, v, c, s) }
+            fn load_module_bytes(&self, b: &[u8]) -> Result<ModuleHandle, HalError> { self.inner.load_module_bytes(b) }
+            unsafe fn unload_module(&self, m: ModuleHandle) -> Result<(), HalError> { unsafe { self.inner.unload_module(m) } }
+            fn get_function(&self, m: ModuleHandle, name: &str) -> Result<tominer_hal::FunctionHandle, HalError> { self.inner.get_function(m, name) }
+            unsafe fn launch_kernel(&self, func: tominer_hal::FunctionHandle, dims: LaunchDims, smem: u32, stream: StreamHandle, args: &mut [*mut c_void]) -> Result<(), HalError> {
+                if func.0 == FN_ZERO_CV {
+                    return unsafe { self.inner.launch_kernel(func, dims, smem, stream, args) };
+                }
+                let mut st = self.inner.state.lock().unwrap();
+                if func.0 == FN_MERKLE_LEVEL {
+                    st.merkle_launches += 1;
+                } else if func.0 == FN_CONST_LEAF_CVS_RANGE {
+                    st.range_launches += 1;
+                }
+                Ok(())
+            }
+            fn create_stream(&self, p: tominer_hal::StreamPriority) -> Result<StreamHandle, HalError> { self.inner.create_stream(p) }
+            unsafe fn destroy_stream(&self, s: StreamHandle) -> Result<(), HalError> { unsafe { self.inner.destroy_stream(s) } }
+            fn stream_synchronize(&self, s: StreamHandle) -> Result<(), HalError> { self.inner.stream_synchronize(s) }
+            fn stream_wait_event(&self, s: StreamHandle, e: tominer_hal::EventHandle) -> Result<(), HalError> { self.inner.stream_wait_event(s, e) }
+            fn device_synchronize(&self) -> Result<(), HalError> { self.inner.device_synchronize() }
+            fn create_event(&self, b: bool) -> Result<tominer_hal::EventHandle, HalError> { self.inner.create_event(b) }
+            unsafe fn destroy_event(&self, e: tominer_hal::EventHandle) -> Result<(), HalError> { unsafe { self.inner.destroy_event(e) } }
+            fn event_record(&self, e: tominer_hal::EventHandle, s: StreamHandle) -> Result<(), HalError> { self.inner.event_record(e, s) }
+            fn event_query(&self, e: tominer_hal::EventHandle) -> Result<bool, HalError> { self.inner.event_query(e) }
+            fn event_synchronize(&self, e: tominer_hal::EventHandle) -> Result<(), HalError> { self.inner.event_synchronize(e) }
+            fn configure_l2_persistence(&self, s: StreamHandle, p: u64, b: usize, h: f32) -> Result<usize, HalError> { self.inner.configure_l2_persistence(s, p, b, h) }
+            fn reset_l2_persistence(&self, s: StreamHandle) -> Result<(), HalError> { self.inner.reset_l2_persistence(s) }
+            fn probe_loaded_clocks(&self, s: StreamHandle) -> Result<tominer_hal::MemoryClockSnapshot, HalError> { self.inner.probe_loaded_clocks(s) }
+            fn load_lane(&self, b: &tominer_hal::VerifiedBundle, c: tominer_hal::MemoryClockSnapshot, o: Option<tominer_hal::LaneProfile>) -> Result<Box<dyn tominer_hal::CompiledLane>, HalError> { self.inner.load_lane(b, c, o) }
+            fn vram_quarantine(&self) -> &dyn tominer_hal::VramQuarantine { self.inner.vram_quarantine() }
+            fn create_event_sync(&self, p: tominer_hal::SyncPolicy) -> Result<Box<dyn tominer_hal::EventSync>, HalError> { self.inner.create_event_sync(p) }
+        }
+
+        let dev = AllocOnlyRangeGpu {
+            inner: SimMerkleGpuDevice::new(true),
+        };
+        let stream = dev.create_stream(tominer_hal::StreamPriority::Low).unwrap();
+        let mod_h = dev.load_module_bytes(&[]).unwrap();
+        let cfg = QualifiedProfile::Gen16x12.mining_config();
+        let p = cfg.params;
+
+        let layout = Compact128BufferLayout::compute(&p, 4).unwrap();
+        let persistent = dev.alloc_device(layout.total_device_bytes(), 256).unwrap();
+        let header = [0x55u8; 76];
+
+        for round in 0..2 {
+            dev.inner.reset_peak_to_current();
+            let base = dev.inner.current_bytes();
+            let job = prepare_gpu_job_with_options(
+                &dev,
+                mod_h,
+                stream,
+                &header,
+                p,
+                JobPrepOptions {
+                    cert_version: 3,
+                    verify_merkle_parity: false,
+                    rows_pattern_spec: cfg.rows_pattern_spec.clone(),
+                    cols_pattern_spec: cfg.cols_pattern_spec.clone(),
+                    compact128: true,
+                    basis_only: false,
+                    use_base_fill_63: false,
+                },
+            )
+            .expect("full Gen16x12 streaming prep");
+
+            let merkle_peak = dev.inner.peak_bytes() - base;
+            assert_eq!(merkle_peak, estimate_merkle_workspace_bytes(&p) as usize + 32);
+            assert!(merkle_peak <= 28 * 1024 * 1024 + 32, "round {round} peak={merkle_peak}");
+            assert!(
+                dev.inner.peak_bytes() as u64 <= estimate_vram_bytes(&p, true),
+                "full Gen16x12 peak {} > estimate_vram_bytes {}",
+                dev.inner.peak_bytes(),
+                estimate_vram_bytes(&p, true)
+            );
+            assert_eq!(dev.inner.current_bytes(), base);
+            job.free_all(&dev);
+        }
+        // 15 range slabs per round * 2 rounds = 30 range launches (slab 0 uses shared const_leaf_cvs).
+        assert_eq!(dev.inner.range_launches(), 30);
+
+        unsafe {
+            let _ = dev.free_device(persistent);
+        }
     }
 }

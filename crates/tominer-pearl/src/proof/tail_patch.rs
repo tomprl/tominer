@@ -17,9 +17,10 @@ use tominer_core::protocol::{
 /// compressed (`zstd`/`gzip`) proofs while still bounding memory allocation.
 pub const MAX_COMPRESSED_PROOF_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum decompressed `PlainProof` byte size accepted by wire decoders (`8 MiB`).
-/// Prevents zstd/gzip decompression bombs and unbounded `bincode` allocations.
-pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum decompressed `PlainProof` byte size accepted by wire decoders (`4 MiB`).
+/// Matches `tominer_stratum::codec::MAX_DECOMPRESSED_BYTES` and prevents zstd/gzip
+/// decompression bombs and unbounded deserialization allocations.
+pub const MAX_DECOMPRESSED_PROOF_BYTES: usize = 4 * 1024 * 1024;
 
 /// Serializes and compresses a structurally validated `PlainProof` for Stratum `mining.submit`.
 pub fn encode_plain_proof_wire(
@@ -189,6 +190,7 @@ mod tests {
 
     #[test]
     fn wire_decoder_rejects_zstd_and_gzip_decompression_bombs() {
+        assert_eq!(MAX_DECOMPRESSED_PROOF_BYTES, 4 * 1024 * 1024);
         let bomb = vec![0u8; MAX_DECOMPRESSED_PROOF_BYTES + 4096];
 
         let zstd_bomb = zstd::stream::encode_all(bomb.as_slice(), 3).expect("zstd bomb");

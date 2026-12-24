@@ -1,6 +1,6 @@
 //! Per-connection Pearl Stratum `v2` / legacy V1 session FSM, timers, and `pearl.challenge` orchestration.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +79,32 @@ pub trait ChallengeSolver: Send + Sync + 'static {
 #[derive(Debug, Default, Clone)]
 pub struct CpuBlake3ChallengeSolver;
 
+fn solve_cpu_nonce_range(
+    task: ChallengeTask,
+    start_nonce: u64,
+    end_nonce_inclusive: u64,
+    cancel: &CancellationToken,
+) -> Option<ChallengeSolution> {
+    for nonce in start_nonce..=end_nonce_inclusive {
+        if (nonce - start_nonce) % 1024 == 0 && cancel.is_cancelled() {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&task.seed_bytes);
+        hasher.update(&nonce.to_le_bytes());
+        let hash = hasher.finalize();
+        if leading_zero_bits(hash.as_bytes()) >= task.difficulty {
+            return Some(ChallengeSolution {
+                challenge_id: task.challenge_id,
+                seed_hex: task.seed_hex,
+                nonce,
+                hash_hex: hex::encode(hash.as_bytes()),
+            });
+        }
+    }
+    None
+}
+
 impl ChallengeSolver for CpuBlake3ChallengeSolver {
     fn solve(
         &self,
@@ -87,25 +113,7 @@ impl ChallengeSolver for CpuBlake3ChallengeSolver {
     ) -> Pin<Box<dyn Future<Output = Option<ChallengeSolution>> + Send>> {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let mut nonce = 0u64;
-                loop {
-                    if nonce % 1024 == 0 && cancel.is_cancelled() {
-                        return None;
-                    }
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update(&task.seed_bytes);
-                    hasher.update(&nonce.to_le_bytes());
-                    let hash = hasher.finalize();
-                    if leading_zero_bits(hash.as_bytes()) >= task.difficulty {
-                        return Some(ChallengeSolution {
-                            challenge_id: task.challenge_id,
-                            seed_hex: task.seed_hex,
-                            nonce,
-                            hash_hex: hex::encode(hash.as_bytes()),
-                        });
-                    }
-                    nonce = nonce.wrapping_add(1);
-                }
+                solve_cpu_nonce_range(task, 0, u64::MAX, &cancel)
             })
             .await
             .ok()
@@ -728,13 +736,17 @@ pub async fn run_authorized_session(
                         .as_ref()
                         .is_some_and(|a| a.challenge_id == challenge_id)
                     {
-                        state.active_challenge = None;
+                        let finished = state.active_challenge.take().unwrap();
                         if let Some(sol) = maybe_solution {
                             let req_id = next_req_id.fetch_add(1, Ordering::Relaxed);
                             state.track_pending_control(req_id, PendingControl::ChallengeResponse);
                             let frame = encode_challenge_response(req_id, &sol);
                             let _ = writer_handle.send_control(frame).await;
                             debug!(challenge_id, req_id, "submitted pearl.challenge_response");
+                        } else {
+                            // Unsolved/cancelled attempt must not permanently suppress retries
+                            // of the same seed on this connection.
+                            state.evict_challenge_dedup(&finished.seed_hex);
                         }
                         state.maybe_start_next_challenge();
                     } else {
@@ -846,6 +858,8 @@ enum PendingControl {
 
 struct ActiveChallenge {
     challenge_id: u64,
+    seed_hex: String,
+    difficulty: u64,
     cancel: CancellationToken,
 }
 
@@ -862,8 +876,8 @@ struct ActiveSessionState {
     diff_factor: Option<f64>,
     pending_control_ids: BTreeMap<u64, PendingControl>,
 
-    // Challenge dedup, rate-limiting & cancellation state.
-    challenge_dedup_set: HashSet<String>,
+    // Challenge dedup (keyed by seed -> highest admitted difficulty), rate-limiting & cancel state.
+    challenge_dedup_map: HashMap<String, u64>,
     challenge_dedup_ring: VecDeque<String>,
     challenge_timestamps: VecDeque<Instant>,
     challenge_queue: VecDeque<ChallengeTask>,
@@ -898,7 +912,7 @@ impl ActiveSessionState {
             max_difficulty,
             diff_factor,
             pending_control_ids: BTreeMap::new(),
-            challenge_dedup_set: HashSet::new(),
+            challenge_dedup_map: HashMap::new(),
             challenge_dedup_ring: VecDeque::with_capacity(CHALLENGE_DEDUP_CAP),
             challenge_timestamps: VecDeque::with_capacity(MAX_CHALLENGES_PER_MINUTE),
             challenge_queue: VecDeque::with_capacity(MAX_PENDING_CHALLENGES),
@@ -919,18 +933,58 @@ impl ActiveSessionState {
         self.pending_control_ids.insert(req_id, ctrl);
     }
 
+    fn evict_challenge_dedup(&mut self, seed_hex: &str) {
+        if self.challenge_dedup_map.remove(seed_hex).is_some() {
+            self.challenge_dedup_ring.retain(|s| s != seed_hex);
+        }
+    }
+
+    fn record_challenge_dedup(&mut self, seed_hex: String, difficulty: u64) {
+        if self.challenge_dedup_map.contains_key(&seed_hex) {
+            self.challenge_dedup_ring.retain(|s| s != &seed_hex);
+        } else if self.challenge_dedup_ring.len() >= CHALLENGE_DEDUP_CAP {
+            if let Some(evicted) = self.challenge_dedup_ring.pop_front() {
+                self.challenge_dedup_map.remove(&evicted);
+            }
+        }
+        self.challenge_dedup_map.insert(seed_hex.clone(), difficulty);
+        self.challenge_dedup_ring.push_back(seed_hex);
+    }
+
     fn cancel_all_challenges(&mut self) {
         if let Some(active) = self.active_challenge.take() {
             active.cancel.cancel();
+            self.evict_challenge_dedup(&active.seed_hex);
         }
-        self.challenge_queue.clear();
+        let cancelled: Vec<String> = self
+            .challenge_queue
+            .drain(..)
+            .map(|t| t.seed_hex)
+            .collect();
+        for seed in cancelled {
+            self.evict_challenge_dedup(&seed);
+        }
     }
 
     fn enqueue_challenge(&mut self, task: ChallengeTask) {
-        // Deduplication ring (64 seeds per connection).
-        if self.challenge_dedup_set.contains(&task.seed_hex) {
-            debug!(seed = %task.seed_hex, "ignoring duplicate pearl.challenge seed");
-            return;
+        // Deduplication ring (64 seeds per connection), keyed by `(seed_hex, difficulty)`:
+        // suppress equal or lower difficulties, but admit difficulty upgrades on the same seed.
+        if let Some(&prev_diff) = self.challenge_dedup_map.get(&task.seed_hex) {
+            if prev_diff >= task.difficulty {
+                debug!(
+                    seed = %task.seed_hex,
+                    difficulty = task.difficulty,
+                    prev_diff,
+                    "ignoring duplicate pearl.challenge seed at <= prior difficulty"
+                );
+                return;
+            }
+            debug!(
+                seed = %task.seed_hex,
+                prev_diff,
+                new_diff = task.difficulty,
+                "admitting difficulty upgrade for existing pearl.challenge seed"
+            );
         }
 
         // Per-connection sliding window rate cap (12/min).
@@ -950,8 +1004,23 @@ impl ActiveSessionState {
             return;
         }
 
+        // If upgrading an existing lower-difficulty task for the same seed that is currently
+        // queued or active, supersede it before enforcing the pending queue cap.
+        let supersedes_active = self
+            .active_challenge
+            .as_ref()
+            .is_some_and(|a| a.seed_hex == task.seed_hex && a.difficulty < task.difficulty);
+        let queued_same_seed = self
+            .challenge_queue
+            .iter()
+            .any(|q| q.seed_hex == task.seed_hex && q.difficulty < task.difficulty);
+
         // Pending queue cap (1 active + 4 pending).
-        if self.active_challenge.is_some() && self.challenge_queue.len() >= MAX_PENDING_CHALLENGES {
+        if !supersedes_active
+            && !queued_same_seed
+            && self.active_challenge.is_some()
+            && self.challenge_queue.len() >= MAX_PENDING_CHALLENGES
+        {
             warn!(
                 pending_cap = MAX_PENDING_CHALLENGES,
                 "dropping pearl.challenge: pending challenge queue full"
@@ -959,14 +1028,18 @@ impl ActiveSessionState {
             return;
         }
 
-        // Record in dedup ring and rate window.
-        if self.challenge_dedup_ring.len() >= CHALLENGE_DEDUP_CAP {
-            if let Some(evicted) = self.challenge_dedup_ring.pop_front() {
-                self.challenge_dedup_set.remove(&evicted);
+        if supersedes_active {
+            if let Some(active) = self.active_challenge.take() {
+                active.cancel.cancel();
             }
         }
-        self.challenge_dedup_set.insert(task.seed_hex.clone());
-        self.challenge_dedup_ring.push_back(task.seed_hex.clone());
+        if queued_same_seed {
+            self.challenge_queue
+                .retain(|q| !(q.seed_hex == task.seed_hex && q.difficulty < task.difficulty));
+        }
+
+        // Record in dedup ring and rate window.
+        self.record_challenge_dedup(task.seed_hex.clone(), task.difficulty);
         self.challenge_timestamps.push_back(now);
 
         self.challenge_queue.push_back(task);
@@ -984,10 +1057,14 @@ impl ActiveSessionState {
         let solver = Arc::clone(&self.challenge_solver);
         let done_tx = self.challenge_done_tx.clone();
         let challenge_id = task.challenge_id;
+        let seed_hex = task.seed_hex.clone();
+        let difficulty = task.difficulty;
         let cancel_clone = cancel.clone();
 
         self.active_challenge = Some(ActiveChallenge {
             challenge_id,
+            seed_hex,
+            difficulty,
             cancel,
         });
 
@@ -1122,6 +1199,9 @@ async fn handle_notification(
                 {
                     job.target_be = target_be;
                     job.diff = Some(diff);
+                    // Difficulty updates modify only the share target on the active job; clear
+                    // `clean_jobs` so downstream GPU workers do not abort in-flight slices.
+                    job.clean_jobs = false;
                     state.last_job = Some(job.clone());
                     let _ = ctx.job_tx.send(Some(job));
                 }
@@ -1145,11 +1225,15 @@ async fn handle_notification(
                     w = next.cols_pattern,
                     "updated Pearl mining geometry"
                 );
+                let changed = state.params != next;
                 state.params = next;
-                if let Some(mut job) = state.last_job.clone() {
-                    job.params = next;
-                    state.last_job = Some(job.clone());
-                    let _ = ctx.job_tx.send(Some(job));
+                if changed {
+                    if let Some(mut job) = state.last_job.clone() {
+                        job.params = next;
+                        job.clean_jobs = false;
+                        state.last_job = Some(job.clone());
+                        let _ = ctx.job_tx.send(Some(job));
+                    }
                 }
             }
             Err(e) => {
@@ -1297,4 +1381,19 @@ fn update_snapshot(
     let mut next = (**snap.load()).clone();
     mutate(&mut next);
     snap.store(Arc::new(next));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_challenge_solver_terminates_at_u64_max_without_wraparound() {
+        let task = ChallengeTask::new(1, "deadbeef", 64).unwrap();
+        let cancel = CancellationToken::new();
+        // Starting near u64::MAX at difficulty 64 must visit u64::MAX and return None cleanly
+        // rather than wrapping back to 0 and spinning forever.
+        let res = solve_cpu_nonce_range(task, u64::MAX - 16, u64::MAX, &cancel);
+        assert!(res.is_none());
+    }
 }
