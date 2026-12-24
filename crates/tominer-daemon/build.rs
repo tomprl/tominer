@@ -4,6 +4,22 @@ use std::path::{Path, PathBuf};
 
 const PRLKB_HEADER_MAGIC: &[u8; 16] = b"PRLKB-BUNDLE-V1\0";
 const PRLKB_FOOTER_MAGIC: &[u8; 8] = b"PRLKBIX1";
+const PRLKB_HEADER_SIZE: usize = 64;
+const PRLKB_FOOTER_SIZE: usize = 48;
+const PRLKB_PAYLOAD_ALIGN: u64 = 64;
+const PRLKB_FORMAT_VERSION: u32 = 1;
+const PRLKB_KERNEL_ABI_V1: u32 = 1;
+const PRLKB_MAX_ENTRIES: u32 = 256;
+const PRLKB_MAX_MANIFEST_LEN: u32 = 65_536;
+const HOST_OS_ABI_MAX: u32 = 2;
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("u32 slice"))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("u64 slice"))
+}
 
 enum BundleSelection {
     Disabled,
@@ -26,13 +42,115 @@ fn resolve_bundle_selection(env_var: &str, default_dir: &Path, filename: &str) -
     BundleSelection::Auto(default_dir.join(filename))
 }
 
-fn validate_prlkb_magic(path: &Path, bytes: &[u8]) {
-    if bytes.len() < 112
-        || &bytes[..PRLKB_HEADER_MAGIC.len()] != PRLKB_HEADER_MAGIC
-        || &bytes[bytes.len() - PRLKB_FOOTER_MAGIC.len()..] != PRLKB_FOOTER_MAGIC
-    {
+fn validate_prlkb_header(path: &Path, bytes: &[u8]) {
+    let min_len = PRLKB_HEADER_SIZE + PRLKB_FOOTER_SIZE;
+    if bytes.len() < min_len || &bytes[..PRLKB_HEADER_MAGIC.len()] != PRLKB_HEADER_MAGIC {
         panic!(
-            "self-contained build error: '{}' is not a valid PRLKB-BUNDLE-V1 file",
+            "self-contained build error: '{}' is not a valid PRLKB-BUNDLE-V1 file (bad magic or truncated)",
+            path.display()
+        );
+    }
+
+    let format_version = read_u32_le(bytes, 0x10);
+    let kernel_abi_version = read_u32_le(bytes, 0x14);
+    let host_os_abi = read_u32_le(bytes, 0x18);
+    let entry_count = read_u32_le(bytes, 0x1c);
+    let payload_region_len = read_u64_le(bytes, 0x20);
+    let manifest_offset = read_u64_le(bytes, 0x28);
+    let manifest_len = read_u32_le(bytes, 0x30);
+    let reserved = read_u64_le(bytes, 0x38);
+
+    if format_version != PRLKB_FORMAT_VERSION {
+        panic!(
+            "self-contained build error: '{}' has unsupported format_version {} (expected {})",
+            path.display(),
+            format_version,
+            PRLKB_FORMAT_VERSION
+        );
+    }
+    if kernel_abi_version != PRLKB_KERNEL_ABI_V1 {
+        panic!(
+            "self-contained build error: '{}' has unsupported kernel_abi_version {} (expected {})",
+            path.display(),
+            kernel_abi_version,
+            PRLKB_KERNEL_ABI_V1
+        );
+    }
+    if host_os_abi > HOST_OS_ABI_MAX {
+        panic!(
+            "self-contained build error: '{}' has invalid host_os_abi {}",
+            path.display(),
+            host_os_abi
+        );
+    }
+    if reserved != 0 {
+        panic!(
+            "self-contained build error: '{}' has non-zero reserved header field 0x{reserved:016x}",
+            path.display()
+        );
+    }
+    if entry_count == 0 || entry_count > PRLKB_MAX_ENTRIES {
+        panic!(
+            "self-contained build error: '{}' has entry_count {} out of range 1..={}",
+            path.display(),
+            entry_count,
+            PRLKB_MAX_ENTRIES
+        );
+    }
+    if payload_region_len % PRLKB_PAYLOAD_ALIGN != 0 {
+        panic!(
+            "self-contained build error: '{}' payload_region_len {} is not 64-byte aligned",
+            path.display(),
+            payload_region_len
+        );
+    }
+    let expected_manifest_offset = (PRLKB_HEADER_SIZE as u64)
+        .checked_add(payload_region_len)
+        .unwrap_or_else(|| {
+            panic!(
+                "self-contained build error: '{}' manifest_offset overflow",
+                path.display()
+            )
+        });
+    if manifest_offset != expected_manifest_offset {
+        panic!(
+            "self-contained build error: '{}' manifest_offset {} != {}",
+            path.display(),
+            manifest_offset,
+            expected_manifest_offset
+        );
+    }
+    if manifest_len == 0 || manifest_len > PRLKB_MAX_MANIFEST_LEN {
+        panic!(
+            "self-contained build error: '{}' manifest_len {} out of range 1..={}",
+            path.display(),
+            manifest_len,
+            PRLKB_MAX_MANIFEST_LEN
+        );
+    }
+    let expected_total_len = manifest_offset
+        .checked_add(manifest_len as u64)
+        .and_then(|v| v.checked_add(PRLKB_FOOTER_SIZE as u64))
+        .unwrap_or_else(|| {
+            panic!(
+                "self-contained build error: '{}' total length overflow",
+                path.display()
+            )
+        });
+    if bytes.len() as u64 != expected_total_len {
+        panic!(
+            "self-contained build error: '{}' exact file length mismatch (got {}, expected {})",
+            path.display(),
+            bytes.len(),
+            expected_total_len
+        );
+    }
+
+    let footer = &bytes[bytes.len() - PRLKB_FOOTER_SIZE..];
+    let manifest_offset_echo = read_u64_le(footer, 32);
+    if manifest_offset_echo != manifest_offset || &footer[40..48] != PRLKB_FOOTER_MAGIC {
+        panic!(
+            "self-contained build error: '{}' has invalid PRLKBIX1 footer or manifest_offset echo",
             path.display()
         );
     }
@@ -84,7 +202,7 @@ fn embed_vendor_bundle(spec: &VendorBundleSpec<'_>) -> (bool, bool) {
             path.display()
         )
     });
-    validate_prlkb_magic(&path, &raw);
+    validate_prlkb_header(&path, &raw);
 
     let compressed = zstd::bulk::compress(&raw, spec.zstd_level).unwrap_or_else(|e| {
         panic!(

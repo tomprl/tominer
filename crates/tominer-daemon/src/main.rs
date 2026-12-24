@@ -43,8 +43,22 @@ fn harden_windows_dll_search_order() {
 #[cfg(not(windows))]
 fn harden_windows_dll_search_order() {}
 
+/// Pins mandatory CUDA Driver API environment variables once during single-threaded process
+/// startup before any Tokio runtime, sensor sampler, or background threads are created, unless
+/// explicitly opted out via `TOMINER_KEEP_CUDA_ENV=1`.
+fn pin_cuda_driver_env() {
+    if std::env::var_os("TOMINER_KEEP_CUDA_ENV").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    // SAFETY: Executed once at the very start of `main()` while the process is strictly
+    // single-threaded, before spawning any Tokio runtime, sensor sampler, or worker threads.
+    std::env::set_var("CUDA_MODULE_LOADING", "LAZY");
+    std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+}
+
 fn main() {
     harden_windows_dll_search_order();
+    pin_cuda_driver_env();
     let code = run();
     process::exit(code);
 }
@@ -92,7 +106,7 @@ fn run() -> i32 {
     };
 
     if std::env::var(ENV_INTERNAL_WORKER).as_deref() == Ok("1") {
-        return worker::run_worker(resolved, daemon_opts);
+        return worker::run_worker(&cli.run, resolved, daemon_opts, &cwd);
     }
 
     if resolved.isolate_gpus {

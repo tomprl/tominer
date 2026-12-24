@@ -2636,6 +2636,9 @@ pub struct GpuExecutionPipeline {
     /// Nonces already submitted for the active Stratum job (prevents `[22, "duplicate"]`
     /// pool rejects when multiple winning tiles occur within the same `43.8 TH` nonce).
     submitted_nonces: std::collections::HashSet<u64>,
+    /// Completed hits drained from `in_flight` slices during a non-aborting difficulty/target
+    /// update (`bind_job` with `!is_new`), paired with the `ActiveJob` active when those slices ran.
+    pending_drained_hits: Vec<(std::sync::Arc<ActiveJob>, HitRecord)>,
 }
 
 impl Drop for GpuExecutionPipeline {
@@ -2680,7 +2683,15 @@ impl GpuExecutionPipeline {
             active_slot: 0,
             use_graphs: !is_mock_dev(dev),
             submitted_nonces: std::collections::HashSet::new(),
+            pending_drained_hits: Vec::new(),
         })
+    }
+
+    /// Takes any valid completed hits drained from in-flight GPU slices during a same-job
+    /// difficulty update (`bind_job` returning `Ok(false)`), paired with the `ActiveJob` under
+    /// which those slices executed.
+    pub fn take_drained_hits(&mut self) -> Vec<(std::sync::Arc<ActiveJob>, HitRecord)> {
+        std::mem::take(&mut self.pending_drained_hits)
     }
 
     pub fn active_job(&self) -> Option<&std::sync::Arc<ActiveJob>> {
@@ -2726,6 +2737,7 @@ impl GpuExecutionPipeline {
             st.sync_cancel_stream(dev);
         }
         self.in_flight.clear();
+        self.pending_drained_hits.clear();
         self.last_step_completed_at = None;
         self.tuner_settled_steps = 0;
         self.pending_tuner_reconfig = false;
@@ -2750,6 +2762,7 @@ impl GpuExecutionPipeline {
         let _ = dev.stream_synchronize(shadow_stream);
         let _ = dev.reset_l2_persistence(active_stream);
         self.in_flight.clear();
+        self.pending_drained_hits.clear();
         self.last_step_completed_at = None;
         self.tuner_settled_steps = 0;
         self.pending_tuner_reconfig = false;
@@ -2797,15 +2810,38 @@ impl GpuExecutionPipeline {
             .unwrap_or(true);
 
         if !is_new {
-            // Difficulty / target update on same geometry: synchronize both streams, reset
-            // queued/prepared state cleanly so no chunk is silently re-executed with stale sync
-            // history, and upload the new penalized target bound.
+            // Difficulty / target update on same geometry: synchronize both streams, drain
+            // any completed hits from `self.in_flight` slices so valid shares are never lost,
+            // reset queued/prepared state cleanly, and upload the new penalized target bound.
             let _ = dev.stream_synchronize(active_stream);
             let _ = dev.stream_synchronize(shadow_stream);
             if let Some(st) = self.backend_state.as_ref() {
                 st.sync_cancel_stream(dev);
             }
-            self.in_flight.clear();
+            let prev_job = self.active_job.clone();
+            let drained_steps: Vec<InFlightStep> = self.in_flight.drain(..).collect();
+            for step in drained_steps {
+                let elapsed = Instant::now().saturating_duration_since(step.launched_at);
+                let _ = self
+                    .meter
+                    .record_slice(step.step_tiles, step.macs_per_tile, elapsed);
+                match self.collect_slot_hits(dev, shadow_stream, &step) {
+                    Ok(raw_hits) => {
+                        let hits = deduplicate_hits_by_nonce(raw_hits, &mut self.submitted_nonces);
+                        if let Some(ref pj) = prev_job {
+                            for rec in hits {
+                                self.pending_drained_hits.push((std::sync::Arc::clone(pj), rec));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to collect hits from completed in-flight slice during difficulty update"
+                        );
+                    }
+                }
+            }
             self.prepared = [None, None];
             self.last_step_completed_at = None;
             self.tuner_settled_steps = 0;
@@ -3658,7 +3694,11 @@ impl GpuExecutionPipeline {
         };
         let d2h_start = Instant::now();
         let raw_hits = self.collect_slot_hits(dev, d2h_stream, &step)?;
-        let hits = deduplicate_hits_by_nonce(raw_hits, &mut self.submitted_nonces);
+        let mut hits = deduplicate_hits_by_nonce(raw_hits, &mut self.submitted_nonces);
+        if !self.pending_drained_hits.is_empty() {
+            let drained = std::mem::take(&mut self.pending_drained_hits);
+            hits.extend(drained.into_iter().map(|(_, rec)| rec));
+        }
         let d2h_ms = d2h_start.elapsed().as_secs_f64() * 1_000.0;
 
         let gemm_ms = (step_elapsed.as_secs_f64() * 1_000.0 - d2h_ms).max(0.0);
@@ -6751,5 +6791,130 @@ mod tests {
         assert_eq!((pinned.host_ptr as usize) % 64, 0);
         // SAFETY: `pinned` has no live host slice or GPU work; freed once at test end.
         unsafe { dev.free_pinned_mapped(pinned).unwrap() };
+    }
+
+    #[test]
+    fn bind_job_difficulty_update_drains_in_flight_hits_instead_of_discarding() {
+        use tominer_hal::{
+            build_bundle, BundleBuildInput, BundleFormat, BundleRole, ComputeBackend, MockBackend,
+            StreamPriority, Vendor, VerifiedBundle, ELF_MACHINE_AMDGPU, HOST_OS_ABI_PORTABLE,
+        };
+
+        let mut elf = vec![0u8; 80];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[18..20].copy_from_slice(&ELF_MACHINE_AMDGPU.to_le_bytes());
+
+        let raw = build_bundle(
+            "m8-drain-test",
+            HOST_OS_ABI_PORTABLE,
+            0b10,
+            &[BundleBuildInput {
+                artifact_id: "amd-gfx1031-gemm-dot4-v1".into(),
+                vendor: Vendor::Amd,
+                arch: "gfx1031".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "standard".into(),
+                format: BundleFormat::HsacoElf,
+                min_driver: "6.2".into(),
+                symbols: vec!["prl_gemm_rdna2_dot4_slice".into()],
+                payload: elf,
+            }],
+        )
+        .unwrap();
+        let bundle = VerifiedBundle::from_bytes(&raw).unwrap();
+        let backend = MockBackend::single_rx6700xt();
+        let identity = backend.enumerate_devices().unwrap().remove(0);
+        let dev = backend.open_device(&identity).unwrap();
+        let active_stream = dev.create_stream(StreamPriority::High).unwrap();
+        let shadow_stream = dev.create_stream(StreamPriority::Low).unwrap();
+        let clock = dev.probe_loaded_clocks(active_stream).unwrap_or_default();
+        let lane = dev.load_lane(&bundle, clock, None).unwrap();
+
+        let mut pipe = GpuExecutionPipeline::new(dev.as_ref(), None, None, false).unwrap();
+        let params = tominer_pearl::QualifiedProfile::SelfTestCompact.params();
+        let mut target_be = [0xffu8; 32];
+        target_be[0] = 0x00;
+        target_be[1] = 0x00;
+        target_be[2] = 0x10;
+        let job1 = ActiveJob {
+            job_generation: 7,
+            job_id: "diff-job".into(),
+            header_76b: [0x33u8; 76],
+            target_be,
+            clean_jobs: true,
+            cert_version: 3,
+            height: Some(1),
+            diff: Some(1.0),
+            params,
+        };
+        assert!(pipe
+            .bind_job(dev.as_ref(), lane.as_ref(), active_stream, shadow_stream, job1.clone())
+            .unwrap());
+
+        // Inject a synthetic completed hit into slot 0's hit_count + hit_ring buffers and
+        // push a matching `InFlightStep` onto `pipe.in_flight` to simulate a depth-2 slice
+        // already on the GPU when `mining.set_difficulty` triggers `!is_new` rebind.
+        let fake_hit = HitRecord {
+            nonce: 0x0000_0000_0000_0042,
+            tile_row: 8,
+            tile_col: 16,
+            job_gen: 7,
+            ticket_digest: [0x01; 32],
+            sample_words: [1, 2, 3, 4, 5, 6, 7, 8],
+            _pad: 0,
+        };
+        let (hit_count_buf, hit_ring_buf) = match pipe.backend_state.as_ref().unwrap() {
+            BackendJobState::Dense(d) => (d.slots[0].hit_count_buf, d.slots[0].hit_ring_buf),
+            BackendJobState::Rdna2Basis(b) => (b.slots[0].hit_count_buf, b.slots[0].hit_ring_buf),
+            BackendJobState::HipWmmaPacked(w) => {
+                (w.slots[0].hit_count_buf, w.slots[0].hit_ring_buf)
+            }
+            BackendJobState::Compact128(c) => (c.slots[0].hit_count_buf, c.slots[0].hit_ring_buf),
+        };
+        dev.memcpy_htod(hit_count_buf, &1u32.to_le_bytes()).unwrap();
+        // SAFETY: `HitRecord` is `#[repr(C)]` POD; slicing its raw bytes for H2D test upload.
+        let hit_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&fake_hit as *const HitRecord).cast::<u8>(),
+                std::mem::size_of::<HitRecord>(),
+            )
+        };
+        dev.memcpy_htod(hit_ring_buf, hit_bytes).unwrap();
+        pipe.in_flight.push_back(InFlightStep {
+            slot: 0,
+            nonces: vec![fake_hit.nonce],
+            step_tiles: 10,
+            macs_per_tile: 100,
+            prep_ms: 0.1,
+            launched_at: Instant::now(),
+            expected_epoch: 0,
+            job_gen: 7,
+        });
+
+        let mut job2 = job1;
+        job2.target_be[2] = 0x08; // stricter difficulty, same generation
+        job2.clean_jobs = false;
+        let is_new = pipe
+            .bind_job(dev.as_ref(), lane.as_ref(), active_stream, shadow_stream, job2)
+            .unwrap();
+        assert!(!is_new, "same-generation difficulty update must be !is_new");
+        assert!(pipe.in_flight.is_empty());
+
+        let drained = pipe.take_drained_hits();
+        assert_eq!(drained.len(), 1, "completed in-flight hit must be drained, not dropped");
+        assert_eq!(drained[0].0.target_be[2], 0x10, "drained hit must retain pre-update ActiveJob");
+        assert_eq!(drained[0].1.nonce, fake_hit.nonce);
+        assert_eq!(drained[0].1.tile_row, 8);
+        assert_eq!(drained[0].1.tile_col, 16);
+
+        pipe.teardown(dev.as_ref(), active_stream, shadow_stream);
+        // SAFETY: Streams idle at end of test; destroyed once.
+        unsafe {
+            dev.destroy_stream(shadow_stream).unwrap();
+            dev.destroy_stream(active_stream).unwrap();
+        }
     }
 }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use tominer_core::config::{
     discover_config_toml, load_overlay, resolve_config_with_ext, CliOverrides, ConfigError,
-    EnvConfig, ExtendedCliOverrides, ResolvedConfig,
+    ConfigOverlay, EnvConfig, ExtendedCliOverrides, ResolvedConfig,
 };
 
 /// Default maximum consecutive GPU fault/freeze restarts before exhausting budget.
@@ -749,5 +749,105 @@ impl RunArgs {
             &env_cfg,
         )?;
         Ok((resolved, daemon_opts))
+    }
+
+    /// Validates a candidate [`ConfigOverlay`] against the full 5-layer configuration resolver
+    /// (`CLI > candidate overlay > config.toml > TOMINER_* > defaults`) before persisting
+    /// `config.overlay.json` or triggering an `exit 73` reload.
+    pub fn validate_candidate_overlay(
+        &self,
+        cwd: &Path,
+        candidate: &ConfigOverlay,
+    ) -> Result<(), String> {
+        let env_cfg = EnvConfig::from_env().map_err(|e| e.to_string())?;
+        let explicit_toml = self.config.as_deref().or(env_cfg.config_path.as_deref());
+        let toml_loaded = discover_config_toml(explicit_toml, cwd).map_err(|e| e.to_string())?;
+        let toml_ref = toml_loaded.as_ref().map(|(_, cfg)| cfg);
+        let cli_overrides = self.to_cli_overrides();
+        let ext_overrides = self.to_extended_cli_overrides();
+        resolve_config_with_ext(
+            &cli_overrides,
+            Some(&ext_overrides),
+            Some(candidate),
+            toml_ref,
+            &env_cfg,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use tominer_core::config::{OverlayConfigSection, OVERLAY_SCHEMA_VERSION};
+
+    #[test]
+    fn validate_candidate_overlay_rejects_invalid_merged_config_before_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[pool]\nurls = [\"stratum+tcp://pool.example.com:3333\"]\nuser = \"0x1234567890abcdef1234567890abcdef12345678.rig1\"\n",
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "tominer",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--api-control",
+            "config",
+            "--api-key",
+            "test-secret-key",
+            "--dns-over-https",
+            "strict",
+            "--doh-url",
+            "https://1.1.1.1/dns-query",
+        ])
+        .unwrap();
+
+        let valid = ConfigOverlay {
+            version: OVERLAY_SCHEMA_VERSION,
+            written_at: "2026-01-01T00:00:00Z".into(),
+            by: "api".into(),
+            config: Some(OverlayConfigSection {
+                pools: Some(vec!["stratum+ssl://pool2.example.com:4444".into()]),
+                ..Default::default()
+            }),
+            oc: None,
+        };
+        assert!(cli.run.validate_candidate_overlay(tmp.path(), &valid).is_ok());
+
+        let invalid_doh = ConfigOverlay {
+            version: OVERLAY_SCHEMA_VERSION,
+            written_at: "2026-01-01T00:00:00Z".into(),
+            by: "api".into(),
+            config: Some(OverlayConfigSection {
+                pools: Some(vec!["stratum+tcp://pool.local:3333".into()]),
+                ..Default::default()
+            }),
+            oc: None,
+        };
+        assert!(cli
+            .run
+            .validate_candidate_overlay(tmp.path(), &invalid_doh)
+            .is_err());
+
+        let invalid_syntax = ConfigOverlay {
+            version: OVERLAY_SCHEMA_VERSION,
+            written_at: "2026-01-01T00:00:00Z".into(),
+            by: "api".into(),
+            config: Some(OverlayConfigSection {
+                pools: Some(vec!["stratum+tcp://missing-port.example.com".into()]),
+                ..Default::default()
+            }),
+            oc: None,
+        };
+        assert!(cli
+            .run
+            .validate_candidate_overlay(tmp.path(), &invalid_syntax)
+            .is_err());
     }
 }

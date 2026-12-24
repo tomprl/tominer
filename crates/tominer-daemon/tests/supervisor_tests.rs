@@ -382,3 +382,52 @@ fn sup_isolate_gpus_sigkill_and_single_gpu_fault_isolation() {
         Duration::from_secs(2)
     ));
 }
+
+#[test]
+fn sup_freeze_report_force_kills_hung_worker_and_classifies_as_freeze_watchdog() {
+    // 1. Shared mode: hung worker emits FreezeReport and blocks forever; supervisor must force-kill
+    //    after bounded grace and classify as FreezeWatchdog (incrementing freeze_count, NOT fault_count).
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_trace = tmp.path().join("shared_freeze_hang.jsonl");
+    let out = base_supervisor_cmd(tmp.path(), &shared_trace, "freeze_hang_after_report")
+        .env("TOMINER_TEST_FREEZE_KILL_GRACE_MS", "250")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "shared supervisor should recover from hung freeze worker cleanly; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let traces = read_traces(&shared_trace);
+    assert_eq!(traces.len(), 2, "expected initial hung worker + clean restart");
+    assert_eq!(traces[0].prior_freeze_count, 0);
+    assert_eq!(traces[1].prior_freeze_count, 1);
+    assert_eq!(
+        traces[1].prior_fault_count, 0,
+        "force-killed freeze worker must be classified as FreezeWatchdog, not GpuFault/Signal"
+    );
+    assert!(!traces[1].vram_quarantine_required);
+
+    // 2. Isolated `--isolate-gpus` mode: broker must ALSO arm the bounded grace-kill timer upon
+    //    FreezeReport, force-kill the wedged worker, classify as FreezeWatchdog, and respawn cleanly.
+    let iso_trace = tmp.path().join("iso_freeze_hang.jsonl");
+    let iso_out = base_supervisor_cmd(tmp.path(), &iso_trace, "freeze_hang_after_report")
+        .args(["--isolate-gpus"])
+        .env("TOMINER_TEST_ISOLATE_DEVICES", "0000:09:00.0")
+        .env("TOMINER_TEST_FREEZE_KILL_GRACE_MS", "250")
+        .output()
+        .unwrap();
+    assert_eq!(
+        iso_out.status.code(),
+        Some(0),
+        "isolated broker should recover from hung freeze worker cleanly; stderr={}",
+        String::from_utf8_lossy(&iso_out.stderr)
+    );
+    let iso_traces = read_traces(&iso_trace);
+    assert_eq!(iso_traces.len(), 2);
+    assert_eq!(iso_traces[0].prior_freeze_count, 0);
+    assert_eq!(iso_traces[1].prior_freeze_count, 1);
+    assert_eq!(iso_traces[1].prior_fault_count, 0);
+    assert!(!iso_traces[1].vram_quarantine_required);
+}

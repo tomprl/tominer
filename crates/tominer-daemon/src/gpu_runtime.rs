@@ -7,16 +7,17 @@
 //! retires failing GPUs fail-closed (`exit 70` if all GPUs retire), runs off-stream `ProofWorker`
 //! CPU `pow_ref` verification, and services `pearl.challenge` requests on GPU.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use tokio::sync::{mpsc, watch};
 use tominer_core::config::{DeviceFilter, ResolvedConfig};
-use tominer_core::exit_codes::{EXIT_ALL_GPUS_RETIRED, EXIT_GPU_FAULT};
+use tominer_core::exit_codes::{DRAIN_GPU_FAULT_SECS, EXIT_ALL_GPUS_RETIRED, EXIT_GPU_FAULT};
 use tominer_core::pause_mask::RigPauseTable;
 use tominer_core::protocol::{ActiveJob, PearlMiningParams};
 use tominer_core::types::{
@@ -128,6 +129,190 @@ pub struct GpuWatchdogHandle {
     pub active_mining: Arc<AtomicBool>,
 }
 
+/// Callback invoked on shared-mode GPU faults to write `tominer-fault-*.json` and emit
+/// `WorkerToSupervisor::FaultReport` before triggering `EXIT_GPU_FAULT` (`72`).
+pub type SharedFaultReporter = Arc<dyn Fn(&str, i64, &str, &str) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy)]
+struct RigEwmaWindow {
+    tau_secs: f64,
+    raw_value: f64,
+    active_secs: f64,
+}
+
+impl RigEwmaWindow {
+    const fn new(tau_secs: f64) -> Self {
+        Self {
+            tau_secs,
+            raw_value: 0.0,
+            active_secs: 0.0,
+        }
+    }
+
+    fn update(&mut self, rate_hs: f64, dt_secs: f64) {
+        if dt_secs <= 0.0 || !rate_hs.is_finite() {
+            return;
+        }
+        let alpha = 1.0 - (-dt_secs / self.tau_secs).exp();
+        self.raw_value = (1.0 - alpha) * self.raw_value + alpha * rate_hs;
+        self.active_secs += dt_secs;
+    }
+
+    fn value(&self) -> f64 {
+        if self.active_secs <= 0.0 {
+            return 0.0;
+        }
+        let bias = 1.0 - (-self.active_secs / self.tau_secs).exp();
+        if bias <= 1e-12 {
+            self.raw_value
+        } else {
+            self.raw_value / bias
+        }
+    }
+}
+
+/// Genuine continuous-time cold-start bias-corrected rolling rig hashrate aggregator across
+/// `1m`, `15m`, `1h`, and `6h` windows (shared by both shared-worker and `--isolate-gpus` broker).
+#[derive(Debug, Clone)]
+pub(crate) struct RigHashrateWindows {
+    last_sample_at: Option<Instant>,
+    last_rate_hs: f64,
+    ewma_1m: RigEwmaWindow,
+    ewma_15m: RigEwmaWindow,
+    ewma_1h: RigEwmaWindow,
+    ewma_6h: RigEwmaWindow,
+}
+
+impl Default for RigHashrateWindows {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RigHashrateWindows {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_sample_at: None,
+            last_rate_hs: 0.0,
+            ewma_1m: RigEwmaWindow::new(60.0),
+            ewma_15m: RigEwmaWindow::new(900.0),
+            ewma_1h: RigEwmaWindow::new(3_600.0),
+            ewma_6h: RigEwmaWindow::new(21_600.0),
+        }
+    }
+
+    /// Observes a rig aggregate hashrate sample at `now` and returns `(1m, 15m, 1h, 6h)`.
+    pub(crate) fn observe(&mut self, total_hs: f64, now: Instant) -> (f64, f64, f64, f64) {
+        let clamped = if total_hs.is_finite() && total_hs > 0.0 {
+            total_hs
+        } else {
+            0.0
+        };
+        if let Some(prev_at) = self.last_sample_at {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            self.last_sample_at = Some(now);
+            if dt > 0.0 {
+                // Integrate the previous rate over the interval `[prev_at, now)` before switching
+                // to the newly observed rate, keeping step transitions accurate.
+                self.observe_dt(clamped, dt);
+            }
+        } else {
+            self.last_sample_at = Some(now);
+            self.last_rate_hs = clamped;
+            if clamped > 0.0 {
+                self.observe_dt(clamped, 1e-3);
+            }
+        }
+        self.last_rate_hs = clamped;
+        self.snapshot()
+    }
+
+    /// Deterministic elapsed-time update helper (`dt_secs > 0`) returning `(1m, 15m, 1h, 6h)`.
+    pub(crate) fn observe_dt(&mut self, rate_hs: f64, dt_secs: f64) -> (f64, f64, f64, f64) {
+        let clamped = if rate_hs.is_finite() && rate_hs > 0.0 {
+            rate_hs
+        } else {
+            0.0
+        };
+        self.ewma_1m.update(clamped, dt_secs);
+        self.ewma_15m.update(clamped, dt_secs);
+        self.ewma_1h.update(clamped, dt_secs);
+        self.ewma_6h.update(clamped, dt_secs);
+        self.last_rate_hs = clamped;
+        self.snapshot()
+    }
+
+    pub(crate) fn snapshot(&self) -> (f64, f64, f64, f64) {
+        if self.ewma_1m.active_secs <= 0.0 {
+            let r = self.last_rate_hs;
+            (r, r, r, r)
+        } else {
+            (
+                self.ewma_1m.value(),
+                self.ewma_15m.value(),
+                self.ewma_1h.value(),
+                self.ewma_6h.value(),
+            )
+        }
+    }
+}
+
+/// Joins an OS thread handle up to `timeout` without occupying a Tokio `spawn_blocking` thread
+/// (so a driver-wedged GPU thread can never deadlock `tokio::runtime::Runtime::drop`).
+/// Returns `true` if the thread exited cleanly within `timeout`, or `false` if detached.
+pub(crate) fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) -> bool {
+    let (tx, rx) = std_mpsc::channel::<()>();
+    if thread::Builder::new()
+        .name("tominer-join-guard".to_string())
+        .spawn(move || {
+            let _ = handle.join();
+            let _ = tx.send(());
+        })
+        .is_err()
+    {
+        return false;
+    }
+    rx.recv_timeout(timeout).is_ok()
+}
+
+/// Joins multiple OS thread handles concurrently within a shared total `timeout` without blocking
+/// on Tokio's blocking pool. Returns `true` iff ALL threads exited within `timeout`.
+fn join_threads_bounded(handles: Vec<JoinHandle<()>>, timeout: Duration) -> bool {
+    let total = handles.len();
+    if total == 0 {
+        return true;
+    }
+    let (tx, rx) = std_mpsc::channel::<usize>();
+    let mut spawned = 0usize;
+    for (idx, handle) in handles.into_iter().enumerate() {
+        let tx_i = tx.clone();
+        if thread::Builder::new()
+            .name(format!("tominer-join-{idx}"))
+            .spawn(move || {
+                let _ = handle.join();
+                let _ = tx_i.send(idx);
+            })
+            .is_ok()
+        {
+            spawned += 1;
+        }
+    }
+    drop(tx);
+    let deadline = Instant::now() + timeout;
+    let mut joined = 0usize;
+    while joined < spawned {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(_) => joined += 1,
+            Err(_) => return false,
+        }
+    }
+    joined == total
+}
+
 /// Running GPU compute engine owned by the worker process.
 pub struct GpuComputeRuntime {
     shutdown: Arc<AtomicBool>,
@@ -150,19 +335,60 @@ impl GpuComputeRuntime {
         &self.watchdog_handles
     }
 
-    /// Stops all GPU mining threads cooperatively and drains the off-stream `ProofWorker`.
-    pub fn shutdown(mut self) {
+    /// Stops all GPU mining threads cooperatively within `timeout` and drains `ProofWorker`
+    /// without blocking indefinitely on a driver-wedged GPU thread.
+    ///
+    /// Returns `true` if every GPU thread and `ProofWorker` joined cleanly within `timeout`, or
+    /// `false` if any thread remained wedged and was detached.
+    pub fn shutdown_bounded(mut self, timeout: Duration) -> bool {
         self.shutdown.store(true, Ordering::Release);
         self.abort_fanout.signal_all();
         if let Some(watcher) = self.abort_watcher.take() {
             watcher.abort();
         }
-        for handle in self.threads.drain(..) {
-            let _ = handle.join();
+        let deadline = Instant::now() + timeout;
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut self.threads);
+        let all_gpu_joined = join_threads_bounded(handles, timeout);
+        if !all_gpu_joined {
+            warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "one or more GPU threads did not join within shutdown timeout; detaching wedged thread(s)"
+            );
         }
-        if let Some(pw) = self.proof_worker.write().ok().and_then(|mut g| g.take()) {
-            pw.shutdown();
-        }
+
+        let pw_joined = if let Ok(mut g) = self.proof_worker.try_write() {
+            if let Some(pw) = g.take() {
+                let pw_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(1));
+                let (tx, rx) = std_mpsc::channel::<()>();
+                if thread::Builder::new()
+                    .name("tominer-pw-join".to_string())
+                    .spawn(move || {
+                        pw.shutdown();
+                        let _ = tx.send(());
+                    })
+                    .is_ok()
+                {
+                    rx.recv_timeout(pw_budget).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        all_gpu_joined && pw_joined
+    }
+
+    /// Stops all GPU mining threads cooperatively and drains the off-stream `ProofWorker`
+    /// within the canonical `DRAIN_GPU_FAULT_SECS` timeout.
+    #[allow(dead_code)]
+    pub fn shutdown(self) {
+        let _ = self.shutdown_bounded(Duration::from_secs(DRAIN_GPU_FAULT_SECS));
     }
 }
 
@@ -195,7 +421,7 @@ fn spawn_job_abort_watcher(
                 }
             };
             if let Some(jgen) = new_gen {
-                current_job_gen.store(jgen, Ordering::Release);
+                current_job_gen.fetch_max(jgen, Ordering::AcqRel);
             }
             if should_signal {
                 abort_fanout.signal_all();
@@ -508,6 +734,29 @@ pub fn load_embedded_bundle(_vendor: Vendor) -> Result<Option<Arc<VerifiedBundle
     Ok(None)
 }
 
+/// Filters discovered compute targets against `--devices` and `--devices-pci` using each
+/// GPU's global `--list-devices` ordinal index (`global_indices`) so a missing kernel bundle for
+/// one vendor never shifts the `--devices <idx>` numbering of another vendor's GPUs.
+fn filter_targets_by_global_indices(
+    cfg: &ResolvedConfig,
+    targets: Vec<GpuComputeTarget>,
+    global_indices: &HashMap<PciBusId, u32>,
+) -> Vec<GpuComputeTarget> {
+    targets
+        .into_iter()
+        .enumerate()
+        .filter(|(fallback_idx, t)| {
+            let pci = t.identity.pci_bdf.to_pci_bus_id();
+            let global_idx = global_indices
+                .get(&pci)
+                .copied()
+                .unwrap_or(*fallback_idx as u32);
+            gpu_selected_by_config(cfg, global_idx, &pci)
+        })
+        .map(|(_, t)| t)
+        .collect()
+}
+
 /// Starts the live multi-vendor GPU compute runtime if verified `.prlkb` bundles and GPUs are
 /// available. Returns `None` when running in a headless/no-GPU environment without matching bundles.
 #[allow(clippy::too_many_arguments)]
@@ -516,17 +765,21 @@ pub fn start_gpu_runtime<F>(
     cli_bundle: Option<&Path>,
     assigned_pci: Option<&str>,
     ramp_up_delay_secs: u64,
+    restart_epoch: u8,
     vram_quarantine_required: bool,
     snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
+    rig_hashrate_windows: Arc<Mutex<RigHashrateWindows>>,
+    stale_dropped_counter: Arc<AtomicU64>,
     pause_table: Arc<RigPauseTable>,
     pool_handle: PoolManagerHandle,
     challenge_rx: mpsc::Receiver<ChallengeDispatchMsg>,
+    fault_reporter: Option<SharedFaultReporter>,
     trigger_exit: F,
 ) -> Option<GpuComputeRuntime>
 where
     F: Fn(i32) + Send + Sync + Clone + 'static,
 {
-    let mut targets = match discover_compute_targets(
+    let raw_targets = match discover_compute_targets(
         cfg.disable_gpu_amd,
         cfg.disable_gpu_nvidia,
         cli_bundle,
@@ -539,16 +792,13 @@ where
         }
     };
 
-    // Apply `--devices` and `--devices-pci` allowlist filtering cleanly.
-    targets = targets
-        .into_iter()
-        .enumerate()
-        .filter(|(idx, t)| {
-            let pci = t.identity.pci_bdf.to_pci_bus_id();
-            gpu_selected_by_config(cfg, *idx as u32, &pci)
-        })
-        .map(|(_, t)| t)
-        .collect();
+    // Preserve canonical global `--list-devices` indices when filtering `--devices <idx>`.
+    let global_indices: HashMap<PciBusId, u32> =
+        crate::list_devices::discover_devices(cfg.disable_gpu_amd, cfg.disable_gpu_nvidia)
+            .into_iter()
+            .map(|d| (d.pci_bus_id, d.id))
+            .collect();
+    let targets = filter_targets_by_global_indices(cfg, raw_targets, &global_indices);
 
     if targets.is_empty() {
         debug!("no matching GPUs + verified .prlkb bundles available; running control-plane mode");
@@ -570,6 +820,8 @@ where
     let current_job_gen = Arc::new(AtomicU64::new(0));
     let pool_for_proof = pool_handle.clone();
     let snap_for_proof = Arc::clone(&snapshot);
+    let stale_for_proof = Arc::clone(&stale_dropped_counter);
+    let fault_for_proof = fault_reporter.clone();
     let trigger_for_proof = trigger_exit.clone();
     let pcis_for_proof = active_pcis.clone();
     let mut consecutive_pow_ref_errors = vec![0u32; targets.len()];
@@ -597,7 +849,14 @@ where
                     warn!(error = %err, "failed to enqueue verified share to PoolManager");
                 }
             }
-            ProofWorkerEvent::StaleDropped { .. } => {}
+            ProofWorkerEvent::StaleDropped { .. } => {
+                stale_for_proof.fetch_add(1, Ordering::Relaxed);
+                snap_for_proof.rcu(|cur| {
+                    let mut next = (**cur).clone();
+                    next.stale_shares = next.stale_shares.saturating_add(1);
+                    next
+                });
+            }
             ProofWorkerEvent::PowRefMismatch {
                 gpu_index,
                 pci_bus_id,
@@ -622,7 +881,18 @@ where
                 if let Some(cnt) = consecutive_pow_ref_errors.get_mut(err_idx) {
                     *cnt = cnt.saturating_add(1);
                     if *cnt >= 8 {
-                        error!(gpu = gpu_index, "consecutive CPU pow_ref errors exceeded threshold; exiting 72");
+                        let detail = format!(
+                            "consecutive CPU pow_ref errors ({}) exceeded threshold",
+                            *cnt
+                        );
+                        error!(
+                            gpu = gpu_index,
+                            pci = %pci_bus_id,
+                            "{detail}; exiting 72"
+                        );
+                        if let Some(ref rep) = fault_for_proof {
+                            rep(pci_bus_id.as_str(), -1, "pow_ref_gate", &detail);
+                        }
                         trigger_for_proof(EXIT_GPU_FAULT);
                     }
                 }
@@ -631,7 +901,15 @@ where
     ) {
         Ok(pw) => pw,
         Err(err) => {
+            let detail = format!("failed to spawn ProofWorker: {err}");
             error!(error = %err, "failed to spawn ProofWorker");
+            if let Some(ref rep) = fault_reporter {
+                let first_pci = active_pcis
+                    .first()
+                    .map(|p| p.as_str())
+                    .unwrap_or("shared");
+                rep(first_pci, -1, "proof_worker_init", &detail);
+            }
             trigger_exit(EXIT_GPU_FAULT);
             return None;
         }
@@ -658,6 +936,7 @@ where
 
     for (gpu_idx, target) in targets.into_iter().enumerate() {
         let snapshot_for_thread = Arc::clone(&snapshot);
+        let rig_windows_for_thread = Arc::clone(&rig_hashrate_windows);
         let pause_table_for_thread = Arc::clone(&pause_table);
         let abort_fanout_for_thread = Arc::clone(&abort_fanout);
         let shutdown_for_thread = Arc::clone(&shutdown);
@@ -666,6 +945,7 @@ where
         let job_rx = pool_handle.job_receiver();
         let current_job_gen_for_thread = Arc::clone(&current_job_gen);
         let challenge_rx_for_thread = Arc::clone(&shared_challenge_rx);
+        let fault_reporter_for_thread = fault_reporter.clone();
         let trigger_exit_for_thread = trigger_exit.clone();
         let ramp_delay = ramp_up_delay_for_gpu(
             cfg.enable_workers_ramp_up,
@@ -695,11 +975,13 @@ where
                     target.identity,
                     target.backend,
                     target.bundle,
+                    restart_epoch,
                     session_salt,
                     vram_budget_mib,
                     iter_profile_enabled,
                     vram_quarantine_required,
                     snapshot_for_thread,
+                    Some(rig_windows_for_thread),
                     pause_table_for_thread,
                     abort_fanout_for_thread,
                     shutdown_for_thread,
@@ -709,6 +991,7 @@ where
                     current_job_gen_for_thread,
                     challenge_rx_for_thread,
                     wd_for_thread,
+                    fault_reporter_for_thread,
                     trigger_exit_for_thread,
                 );
             });
@@ -754,11 +1037,13 @@ fn run_single_gpu_loop<F>(
     identity: GpuIdentity,
     backend: Arc<dyn ComputeBackend>,
     bundle: Arc<VerifiedBundle>,
+    restart_epoch: u8,
     session_salt: u8,
     vram_budget_mib: Option<u64>,
     iter_profile_enabled: bool,
     vram_quarantine_required: bool,
     snapshot: Arc<ArcSwap<RigRuntimeSnapshot>>,
+    rig_hashrate_windows: Option<Arc<Mutex<RigHashrateWindows>>>,
     pause_table: Arc<RigPauseTable>,
     abort_fanout: Arc<AbortFanout>,
     shutdown: Arc<AtomicBool>,
@@ -768,6 +1053,7 @@ fn run_single_gpu_loop<F>(
     current_job_gen: Arc<AtomicU64>,
     challenge_rx: Arc<Mutex<mpsc::Receiver<ChallengeDispatchMsg>>>,
     watchdog: GpuWatchdogHandle,
+    fault_reporter: Option<SharedFaultReporter>,
     trigger_exit: F,
 ) where
     F: Fn(i32) + Send + Sync + 'static,
@@ -1044,7 +1330,7 @@ fn run_single_gpu_loop<F>(
     };
 
     let challenge_runner = GpuChallengeRunner::new();
-    let mut nonce_part = NoncePartition::new(gpu_idx as u8, 0, session_salt);
+    let mut nonce_part = NoncePartition::new(gpu_idx as u8, restart_epoch & 0x03, session_salt);
     let snapshot_gpu_id = snapshot
         .load()
         .gpus
@@ -1110,7 +1396,7 @@ fn run_single_gpu_loop<F>(
             match latest {
                 Some(job) => {
                     let jgen = job.job_generation;
-                    current_job_gen.store(jgen, Ordering::Release);
+                    current_job_gen.fetch_max(jgen, Ordering::AcqRel);
                     match pipeline.bind_job(
                         dev.as_ref(),
                         lane.as_ref(),
@@ -1121,6 +1407,52 @@ fn run_single_gpu_loop<F>(
                         Ok(is_new_job) => {
                             if is_new_job {
                                 nonce_part.reset_for_new_job();
+                            } else {
+                                // Drain any valid shares completed by in-flight slices prior to
+                                // the same-generation difficulty update (`M8`).
+                                let drained = pipeline.take_drained_hits();
+                                if !drained.is_empty() {
+                                    let rig_hs = snapshot.load().hashrate;
+                                    if let (Some(gpu_job), Some(frame)) =
+                                        (pipeline.active_gpu_job(), pipeline.active_frame())
+                                    {
+                                        for (prev_job, rec) in drained {
+                                            match gpu_job.open_plain_proof(
+                                                rec.nonce,
+                                                rec.tile_row,
+                                                rec.tile_col,
+                                            ) {
+                                                Ok(plain_proof) => {
+                                                    let cand = CandidateHit {
+                                                        gpu_index: gpu_idx,
+                                                        pci_bus_id: pci_bus_id.clone(),
+                                                        job: prev_job,
+                                                        frame: Arc::clone(frame),
+                                                        hit_record: rec,
+                                                        plain_proof,
+                                                        reported_hs: rig_hs,
+                                                    };
+                                                    if let Ok(pw_guard) = proof_worker.read() {
+                                                        if let Some(ref pw) = *pw_guard {
+                                                            let _ = pw.try_submit_candidate(cand);
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    warn!(
+                                                        gpu = gpu_idx,
+                                                        pci = %pci_bus_id,
+                                                        nonce = rec.nonce,
+                                                        tile_row = rec.tile_row,
+                                                        tile_col = rec.tile_col,
+                                                        error = %err,
+                                                        "failed to open PlainProof for drained GPU hit"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             watchdog
                                 .last_progress_mono_ms
@@ -1183,13 +1515,11 @@ fn run_single_gpu_loop<F>(
                 if out.cancelled {
                     continue;
                 }
-                let hs = out
-                    .meter_snapshot
-                    .hashrate_1m_hs
-                    .max(out.meter_snapshot.hashrate_instant_hs);
+                let hs = out.meter_snapshot.hashrate_instant_hs;
                 let ext = out.extended_telemetry;
-                update_gpu_snapshot_with_telemetry(
+                update_gpu_snapshot_with_windows(
                     &snapshot,
+                    rig_hashrate_windows.as_deref(),
                     Some(&pci_bus_id),
                     gpu_idx,
                     snapshot_gpu_id,
@@ -1209,22 +1539,33 @@ fn run_single_gpu_loop<F>(
                         pipeline.active_frame(),
                     ) {
                         for &rec in &out.hits {
-                            if let Ok(plain_proof) =
-                                gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col)
-                            {
-                                let cand = CandidateHit {
-                                    gpu_index: gpu_idx,
-                                    pci_bus_id: pci_bus_id.clone(),
-                                    job: Arc::clone(job),
-                                    frame: Arc::clone(frame),
-                                    hit_record: rec,
-                                    plain_proof,
-                                    reported_hs: rig_hs,
-                                };
-                                if let Ok(pw_guard) = proof_worker.read() {
-                                    if let Some(ref pw) = *pw_guard {
-                                        let _ = pw.try_submit_candidate(cand);
+                            match gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col) {
+                                Ok(plain_proof) => {
+                                    let cand = CandidateHit {
+                                        gpu_index: gpu_idx,
+                                        pci_bus_id: pci_bus_id.clone(),
+                                        job: Arc::clone(job),
+                                        frame: Arc::clone(frame),
+                                        hit_record: rec,
+                                        plain_proof,
+                                        reported_hs: rig_hs,
+                                    };
+                                    if let Ok(pw_guard) = proof_worker.read() {
+                                        if let Some(ref pw) = *pw_guard {
+                                            let _ = pw.try_submit_candidate(cand);
+                                        }
                                     }
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        gpu = gpu_idx,
+                                        pci = %pci_bus_id,
+                                        nonce = rec.nonce,
+                                        tile_row = rec.tile_row,
+                                        tile_col = rec.tile_col,
+                                        error = %err,
+                                        "failed to open PlainProof for GPU hit"
+                                    );
                                 }
                             }
                         }
@@ -1233,7 +1574,16 @@ fn run_single_gpu_loop<F>(
             }
             Err(err) => {
                 watchdog.active_mining.store(false, Ordering::Release);
-                error!(gpu = gpu_idx, error = %err, "GPU slice launch failed; triggering exit 72");
+                let detail = format!("GPU slice launch failed: {err}");
+                error!(
+                    gpu = gpu_idx,
+                    pci = %pci_bus_id,
+                    error = %err,
+                    "GPU slice launch failed; triggering exit 72"
+                );
+                if let Some(ref rep) = fault_reporter {
+                    rep(pci_bus_id.as_str(), -1, "gemm_slice", &detail);
+                }
                 trigger_exit(EXIT_GPU_FAULT);
                 break;
             }
@@ -1269,11 +1619,12 @@ pub(crate) fn update_gpu_snapshot<F>(
 ) where
     F: Fn(&mut tominer_core::types::GpuRuntimeSnapshot),
 {
-    update_gpu_snapshot_with_telemetry(snapshot, pci_bus_id, gpu_idx, gpu_idx, None, f);
+    update_gpu_snapshot_with_windows(snapshot, None, pci_bus_id, gpu_idx, gpu_idx, None, f);
 }
 
-pub(crate) fn update_gpu_snapshot_with_telemetry<F>(
+pub(crate) fn update_gpu_snapshot_with_windows<F>(
     snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    rig_windows: Option<&Mutex<RigHashrateWindows>>,
     pci_bus_id: Option<&PciBusId>,
     gpu_idx: u32,
     telemetry_gpu_id: u32,
@@ -1282,6 +1633,7 @@ pub(crate) fn update_gpu_snapshot_with_telemetry<F>(
 ) where
     F: Fn(&mut tominer_core::types::GpuRuntimeSnapshot),
 {
+    let mut observed_total_hs = 0.0_f64;
     snapshot.rcu(|cur| {
         let mut next = (**cur).clone();
         let target_idx = pci_bus_id
@@ -1316,16 +1668,61 @@ pub(crate) fn update_gpu_snapshot_with_telemetry<F>(
             }
         }
 
+        observed_total_hs = total_hs;
         next.hashrate = total_hs;
-        next.hashrate_1m = total_hs;
-        next.hashrate_15m = total_hs;
-        next.hashrate_1h = total_hs;
-        next.hashrate_6h = total_hs;
+        if rig_windows.is_none() {
+            next.hashrate_1m = total_hs;
+            next.hashrate_15m = total_hs;
+            next.hashrate_1h = total_hs;
+            next.hashrate_6h = total_hs;
+        }
         next.power_w = any_power.then_some(total_power_w);
         next.hashrate_per_watt = next
             .power_w
             .filter(|&w| w.is_finite() && w > 0.0)
             .map(|w| next.hashrate / w);
+        next
+    });
+
+    if let Some(windows) = rig_windows {
+        let (h1m, h15m, h1h, h6h) = match windows.lock() {
+            Ok(mut w) => w.observe(observed_total_hs, Instant::now()),
+            Err(_) => (
+                observed_total_hs,
+                observed_total_hs,
+                observed_total_hs,
+                observed_total_hs,
+            ),
+        };
+        snapshot.rcu(|cur| {
+            let mut next = (**cur).clone();
+            next.hashrate_1m = h1m;
+            next.hashrate_15m = h15m;
+            next.hashrate_1h = h1h;
+            next.hashrate_6h = h6h;
+            next
+        });
+    }
+}
+
+/// Periodically ticks `rig_windows` with the snapshot's current aggregate `hashrate` so rolling
+/// `1m`/`15m`/`1h`/`6h` windows advance and decay cleanly when GPUs pause, stall, or retire.
+pub(crate) fn tick_rig_hashrate_windows(
+    snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    rig_windows: &Mutex<RigHashrateWindows>,
+) {
+    let cur_total_hs = snapshot.load().hashrate;
+    let Ok(mut w) = rig_windows.lock() else {
+        return;
+    };
+    let (h1m, h15m, h1h, h6h) = w.observe(cur_total_hs, Instant::now());
+    drop(w);
+    snapshot.rcu(|cur| {
+        let mut next = (**cur).clone();
+        next.hashrate_1m = h1m;
+        next.hashrate_15m = h15m;
+        next.hashrate_1h = h1h;
+        next.hashrate_6h = h6h;
         next
     });
 }
@@ -1548,10 +1945,12 @@ mod tests {
             backend,
             bundle,
             0,
+            0,
             None,
             false,
             false,
             Arc::clone(&snapshot),
+            None,
             pause_table,
             abort_fanout,
             shutdown,
@@ -1561,6 +1960,7 @@ mod tests {
             current_job_gen,
             shared_chal_rx,
             wd,
+            None,
             move |code| {
                 exit_code_cb.store(code as u32, Ordering::SeqCst);
             },
@@ -1690,11 +2090,133 @@ mod tests {
                 let b = cuda.expect("expected embedded CUDA bundle");
                 assert!(b.entries().iter().any(|e| e.vendor == Vendor::Nvidia));
             }
+            #[cfg(not(has_embedded_cuda_prlkb))]
+            assert!(cuda.is_none());
             #[cfg(has_embedded_hip_prlkb)]
             {
                 let b = hip.expect("expected embedded HIP bundle");
                 assert!(b.entries().iter().any(|e| e.vendor == Vendor::Amd));
             }
+            #[cfg(not(has_embedded_hip_prlkb))]
+            assert!(hip.is_none());
         }
+    }
+
+    #[test]
+    fn shutdown_bounded_detaches_wedged_thread_without_hanging() {
+        let wedged = thread::spawn(|| {
+            // Simulate a driver-wedged GPU thread that ignores shutdown signals.
+            thread::sleep(Duration::from_secs(30));
+        });
+        let rt = GpuComputeRuntime {
+            shutdown: Arc::new(AtomicBool::new(false)),
+            abort_fanout: Arc::new(AbortFanout::new()),
+            abort_watcher: None,
+            threads: vec![wedged],
+            proof_worker: Arc::new(std::sync::RwLock::new(None)),
+            active_pcis: Vec::new(),
+            watchdog_handles: Vec::new(),
+        };
+        let t0 = Instant::now();
+        let all_joined = rt.shutdown_bounded(Duration::from_millis(120));
+        let elapsed = t0.elapsed();
+        assert!(!all_joined, "wedged thread must report timed-out/detached");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded shutdown blocked too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn rig_hashrate_windows_track_distinct_1m_15m_1h_6h_ewma_curves() {
+        let mut w = RigHashrateWindows::new();
+        // Sustain 1000 H/s for 600 s.
+        for _ in 0..60 {
+            w.observe_dt(1000.0, 10.0);
+        }
+        let (h1m_0, h15m_0, h1h_0, h6h_0) = w.snapshot();
+        assert!((h1m_0 - 1000.0).abs() < 1e-6);
+        assert!((h15m_0 - 1000.0).abs() < 1e-6);
+        assert!((h1h_0 - 1000.0).abs() < 1e-6);
+        assert!((h6h_0 - 1000.0).abs() < 1e-6);
+
+        // Drop to 200 H/s for 30 s: shorter windows must respond strictly faster than longer ones.
+        let (h1m, h15m, h1h, h6h) = w.observe_dt(200.0, 30.0);
+        assert!(
+            h1m < h15m && h15m < h1h && h1h < h6h && h6h < 1000.0,
+            "expected strictly ordered EWMA windows after drop: 1m={h1m} 15m={h15m} 1h={h1h} 6h={h6h}"
+        );
+    }
+
+    #[test]
+    fn devices_index_filter_preserves_global_list_devices_index_when_vendor_bundle_missing() {
+        let mut elf = vec![0u8; 80];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[18..20].copy_from_slice(&ELF_MACHINE_AMDGPU.to_le_bytes());
+
+        let raw = build_bundle(
+            "l16-test",
+            HOST_OS_ABI_PORTABLE,
+            0b10,
+            &[BundleBuildInput {
+                artifact_id: "amd-gfx1031-gemm-dot4-v1".into(),
+                vendor: Vendor::Amd,
+                arch: "gfx1031".into(),
+                role: BundleRole::NoisyGemm,
+                profile: "standard".into(),
+                format: BundleFormat::HsacoElf,
+                min_driver: "6.2".into(),
+                symbols: vec!["prl_gemm_rdna2_dot4_slice".into()],
+                payload: elf,
+            }],
+        )
+        .unwrap();
+        let bundle = Arc::new(VerifiedBundle::from_bytes(&raw).unwrap());
+        let backend: Arc<dyn ComputeBackend> = Arc::new(MockBackend::single_rx6700xt());
+        let identity = backend.enumerate_devices().unwrap().remove(0);
+        let amd_pci = identity.pci_bdf.to_pci_bus_id();
+
+        // Simulate global --list-devices where GPU 0 is an unbundled NVIDIA card and GPU 1 is AMD.
+        let mut global_indices = HashMap::new();
+        global_indices.insert(PciBusId::parse("0000:01:00.0").unwrap(), 0);
+        global_indices.insert(amd_pci.clone(), 1);
+
+        let cli_select_1 = CliOverrides {
+            urls: Some(vec!["stratum+tcp://127.0.0.1:3333".into()]),
+            user: Some("prl1qtest".into()),
+            devices: Some("1".into()),
+            ..Default::default()
+        };
+        let cfg_1 =
+            resolve_config_with_ext(&cli_select_1, None, None, None, &EnvConfig::default())
+                .unwrap();
+        let target = GpuComputeTarget {
+            identity: identity.clone(),
+            backend: Arc::clone(&backend),
+            bundle: Arc::clone(&bundle),
+        };
+        let kept = filter_targets_by_global_indices(&cfg_1, vec![target], &global_indices);
+        assert_eq!(kept.len(), 1, "--devices 1 must select AMD GPU at global index 1");
+
+        let cli_select_0 = CliOverrides {
+            devices: Some("0".into()),
+            ..cli_select_1
+        };
+        let cfg_0 =
+            resolve_config_with_ext(&cli_select_0, None, None, None, &EnvConfig::default())
+                .unwrap();
+        let target2 = GpuComputeTarget {
+            identity,
+            backend,
+            bundle,
+        };
+        let excluded = filter_targets_by_global_indices(&cfg_0, vec![target2], &global_indices);
+        assert!(
+            excluded.is_empty(),
+            "--devices 0 must NOT silently select global GPU 1 when GPU 0 has no bundle"
+        );
     }
 }

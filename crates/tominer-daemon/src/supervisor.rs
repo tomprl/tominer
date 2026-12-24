@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tominer_core::config::{overlay_path, ResolvedConfig};
 use tominer_core::exit_codes::{
-    classify_wait_status, ExitClassification, CLEAN_RUN_RESET_SECS, EXIT_ALL_GPUS_RETIRED,
-    EXIT_CLI_ERROR, EXIT_ERROR, EXIT_OK, MAX_RECONFIGS_PER_HOUR, RECONFIG_WINDOW_SECS,
-    STALE_FAULT_LOG_SECS,
+    classify_wait_status, ExitClassification, CLEAN_RUN_RESET_SECS, DRAIN_GPU_FAULT_SECS,
+    EXIT_ALL_GPUS_RETIRED, EXIT_CLI_ERROR, EXIT_ERROR, EXIT_OK, MAX_RECONFIGS_PER_HOUR,
+    RECONFIG_WINDOW_SECS, STALE_FAULT_LOG_SECS,
 };
 use tominer_core::hooks::run_hook_script;
 use tominer_core::ipc::{
@@ -49,6 +49,22 @@ pub const ENV_INTERNAL_RECONFIG_LAST_AGO: &str = "TOMINER_INTERNAL_RECONFIG_LAST
 
 /// Graceful shutdown wait timeout before escalating to `SIGTERM` -> `SIGKILL`.
 pub const SHUTDOWN_GRACE_SECS: u64 = 5;
+
+/// Bounded grace period after receiving `FreezeReport` before force-killing a wedged worker
+/// (`DRAIN_GPU_FAULT_SECS + 5 s` = `10 s`).
+pub const FREEZE_KILL_GRACE_SECS: u64 = DRAIN_GPU_FAULT_SECS + 5;
+
+/// Effective grace period before force-killing a worker after `FreezeReport`
+/// (overridable in `test-harness` via `TOMINER_TEST_FREEZE_KILL_GRACE_MS` for fast tests).
+pub fn effective_freeze_kill_grace() -> Duration {
+    #[cfg(feature = "test-harness")]
+    if let Ok(v) = std::env::var("TOMINER_TEST_FREEZE_KILL_GRACE_MS") {
+        if let Ok(ms) = v.parse::<u64>() {
+            return Duration::from_millis(ms.max(50));
+        }
+    }
+    Duration::from_secs(FREEZE_KILL_GRACE_SECS)
+}
 
 /// Structured JSON report written by a worker immediately prior to `exit 72`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,6 +515,45 @@ where
                 continue;
             }
         }
+        // Handle clustered short flags combining boolean flags (`-L`, `-n`) with `-p`
+        // (e.g. `-Lp secret`, `-Lnp=secret`, `-npsecret`), while leaving value-taking short
+        // flags (`-o`, `-u`, `-w`, etc.) completely untouched.
+        if s.starts_with('-') && !s.starts_with("--") && s.len() > 2 {
+            let body = &s[1..];
+            let mut prefix_bools = String::new();
+            let mut password_rest: Option<&str> = None;
+            let mut non_secret_value_flag = false;
+            for (byte_idx, ch) in body.char_indices() {
+                match ch {
+                    'L' | 'n' => prefix_bools.push(ch),
+                    'p' => {
+                        password_rest = Some(&body[byte_idx + ch.len_utf8()..]);
+                        break;
+                    }
+                    _ => {
+                        non_secret_value_flag = true;
+                        break;
+                    }
+                }
+            }
+            if !non_secret_value_flag {
+                if let Some(rest) = password_rest {
+                    if !prefix_bools.is_empty() {
+                        clean_args.push(OsString::from(format!("-{prefix_bools}")));
+                    }
+                    if rest.is_empty() {
+                        if let Some(val) = iter.next() {
+                            record("TOMINER_PASSWORD", "password", val);
+                        }
+                    } else if let Some(after_eq) = rest.strip_prefix('=') {
+                        record("TOMINER_PASSWORD", "password", OsString::from(after_eq));
+                    } else {
+                        record("TOMINER_PASSWORD", "password", OsString::from(rest));
+                    }
+                    continue;
+                }
+            }
+        }
         if s == "--api-key" {
             if let Some(val) = iter.next() {
                 record("TOMINER_API_KEY", "api_key", val);
@@ -926,29 +981,72 @@ pub fn spawn_worker_process(spec: &WorkerSpawnSpec) -> io::Result<SpawnedWorker>
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcPollOutcome {
+    FrameRead,
+    TimedOut,
+    EofOrError,
+}
+
 fn poll_shared_worker_ipc_frame(
     frame_reader: &mut IncrementalFrameReader,
     stream: &mut impl io::Read,
     last_ipc_fault_pci: &mut Option<String>,
     last_ipc_freeze_pci: &mut Option<String>,
-) {
+    freeze_kill_deadline: &mut Option<Instant>,
+) -> IpcPollOutcome {
     match frame_reader.read_frame::<_, WorkerToSupervisor>(stream) {
-        Ok((_, env)) => match env.body {
-            WorkerToSupervisor::FaultReport { pci_bus_id, .. } => {
-                *last_ipc_fault_pci = Some(pci_bus_id);
+        Ok((_, env)) => {
+            match env.body {
+                WorkerToSupervisor::FaultReport { pci_bus_id, .. } => {
+                    *last_ipc_fault_pci = Some(pci_bus_id);
+                }
+                WorkerToSupervisor::FreezeReport { pci_bus_id, .. } => {
+                    *last_ipc_freeze_pci = Some(pci_bus_id);
+                    if freeze_kill_deadline.is_none() {
+                        *freeze_kill_deadline = Some(Instant::now() + effective_freeze_kill_grace());
+                    }
+                }
+                _ => {}
             }
-            WorkerToSupervisor::FreezeReport { pci_bus_id, .. } => {
-                *last_ipc_freeze_pci = Some(pci_bus_id);
-            }
-            _ => {}
-        },
+            IpcPollOutcome::FrameRead
+        }
         Err(tominer_core::ipc::IpcError::Io(ref ioe))
             if matches!(
                 ioe.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) => {}
-        Err(_) => {}
+            ) =>
+        {
+            IpcPollOutcome::TimedOut
+        }
+        Err(_) => IpcPollOutcome::EofOrError,
     }
+}
+
+/// Drains up to `max_frames` buffered IPC frames without spinning indefinitely, returning `false`
+/// once the stream reaches EOF or error.
+fn drain_shared_worker_ipc_frames(
+    frame_reader: &mut IncrementalFrameReader,
+    stream: &mut impl io::Read,
+    last_ipc_fault_pci: &mut Option<String>,
+    last_ipc_freeze_pci: &mut Option<String>,
+    freeze_kill_deadline: &mut Option<Instant>,
+    max_frames: usize,
+) -> bool {
+    for _ in 0..max_frames {
+        match poll_shared_worker_ipc_frame(
+            frame_reader,
+            stream,
+            last_ipc_fault_pci,
+            last_ipc_freeze_pci,
+            freeze_kill_deadline,
+        ) {
+            IpcPollOutcome::FrameRead => continue,
+            IpcPollOutcome::TimedOut => return true,
+            IpcPollOutcome::EofOrError => return false,
+        }
+    }
+    true
 }
 
 /// Runs the default 1-Supervisor + 1-Shared-Worker supervision loop.
@@ -1023,7 +1121,15 @@ pub fn run_shared_supervisor(
         let spawned_at = Instant::now();
         let mut last_ipc_fault_pci: Option<String> = None;
         let mut last_ipc_freeze_pci: Option<String> = None;
+        let mut freeze_kill_deadline: Option<Instant> = None;
+        let mut forced_freeze_kill = false;
         let mut ipc_frame_reader = IncrementalFrameReader::new();
+        #[cfg(unix)]
+        let mut ipc_open = true;
+        #[cfg(windows)]
+        let mut ipc_open = worker.ipc.is_some();
+        #[cfg(not(any(unix, windows)))]
+        let mut ipc_open = false;
 
         let status = loop {
             if shutdown_requested() {
@@ -1034,35 +1140,87 @@ pub fn run_shared_supervisor(
                 return EXIT_OK;
             }
 
-            #[cfg(unix)]
-            poll_shared_worker_ipc_frame(
-                &mut ipc_frame_reader,
-                &mut worker.ipc,
-                &mut last_ipc_fault_pci,
-                &mut last_ipc_freeze_pci,
-            );
-            #[cfg(windows)]
-            let polled_ipc = if let Some(ref mut ipc) = worker.ipc {
-                poll_shared_worker_ipc_frame(
-                    &mut ipc_frame_reader,
-                    ipc,
-                    &mut last_ipc_fault_pci,
-                    &mut last_ipc_freeze_pci,
-                );
-                true
-            } else {
-                false
-            };
+            if ipc_open {
+                #[cfg(unix)]
+                {
+                    ipc_open = drain_shared_worker_ipc_frames(
+                        &mut ipc_frame_reader,
+                        &mut worker.ipc,
+                        &mut last_ipc_fault_pci,
+                        &mut last_ipc_freeze_pci,
+                        &mut freeze_kill_deadline,
+                        64,
+                    );
+                }
+                #[cfg(windows)]
+                {
+                    if let Some(ref mut ipc) = worker.ipc {
+                        ipc_open = drain_shared_worker_ipc_frames(
+                            &mut ipc_frame_reader,
+                            ipc,
+                            &mut last_ipc_fault_pci,
+                            &mut last_ipc_freeze_pci,
+                            &mut freeze_kill_deadline,
+                            64,
+                        );
+                    } else {
+                        ipc_open = false;
+                    }
+                }
+            }
 
             match worker.child.try_wait() {
-                Ok(Some(st)) => break st,
+                Ok(Some(st)) => {
+                    // Drain any trailing buffered IPC frames (e.g. FaultReport/FreezeReport)
+                    // emitted immediately before child exit.
+                    if ipc_open {
+                        #[cfg(unix)]
+                        {
+                            let _ = worker.ipc.set_read_timeout(Some(Duration::from_millis(10)));
+                            let _ = drain_shared_worker_ipc_frames(
+                                &mut ipc_frame_reader,
+                                &mut worker.ipc,
+                                &mut last_ipc_fault_pci,
+                                &mut last_ipc_freeze_pci,
+                                &mut freeze_kill_deadline,
+                                64,
+                            );
+                        }
+                        #[cfg(windows)]
+                        if let Some(ref mut ipc) = worker.ipc {
+                            let _ = ipc.set_read_timeout(Some(Duration::from_millis(10)));
+                            let _ = drain_shared_worker_ipc_frames(
+                                &mut ipc_frame_reader,
+                                ipc,
+                                &mut last_ipc_fault_pci,
+                                &mut last_ipc_freeze_pci,
+                                &mut freeze_kill_deadline,
+                                64,
+                            );
+                        }
+                    }
+                    break st;
+                }
                 Ok(None) => {
-                    #[cfg(windows)]
-                    if !polled_ipc {
+                    if freeze_kill_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        eprintln!(
+                            "warning: worker did not exit within grace period after FreezeReport; force-killing"
+                        );
+                        let _ = worker.child.kill();
+                        let st = match worker.child.wait() {
+                            Ok(st) => st,
+                            Err(err) => {
+                                eprintln!("error: failed waiting for force-killed worker: {err}");
+                                return EXIT_ERROR;
+                            }
+                        };
+                        forced_freeze_kill = true;
+                        break st;
+                    }
+                    // Sleep when IPC has closed/errored (or is absent) to prevent 100% CPU busy-spin.
+                    if !ipc_open {
                         std::thread::sleep(Duration::from_millis(25));
                     }
-                    #[cfg(not(any(unix, windows)))]
-                    std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(err) => {
                     eprintln!("error: failed waiting for worker process: {err}");
@@ -1072,7 +1230,11 @@ pub fn run_shared_supervisor(
         };
 
         let elapsed_secs = spawned_at.elapsed().as_secs();
-        let classification = classify_wait_status(status);
+        let classification = if forced_freeze_kill {
+            ExitClassification::FreezeWatchdog
+        } else {
+            classify_wait_status(status)
+        };
 
         match classification {
             ExitClassification::Clean => return EXIT_OK,
@@ -1251,5 +1413,91 @@ mod tests {
         assert_eq!(plain_args.len(), 2);
         assert!(plain_envs.is_empty());
         assert!(plain_marker.is_empty());
+    }
+
+    #[test]
+    fn sanitize_worker_args_strips_clustered_short_password_flags() {
+        let cases: &[(&[&str], &str, &str)] = &[
+            (&["-Lp", "clust-secret-1"], "-L", "clust-secret-1"),
+            (&["-Lnp=clust-secret-2"], "-Ln", "clust-secret-2"),
+            (&["-npclust-secret-3"], "-n", "clust-secret-3"),
+        ];
+        for &(raw_slice, expected_flag, expected_pass) in cases {
+            let (args, envs, marker) =
+                sanitize_worker_args_and_env(raw_slice.iter().map(OsString::from));
+            let arg_strs: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(arg_strs, vec![expected_flag.to_string()]);
+            assert_eq!(envs.len(), 1);
+            assert_eq!(envs[0].0, "TOMINER_PASSWORD");
+            assert_eq!(envs[0].1.to_string_lossy(), expected_pass);
+            assert_eq!(marker, "password");
+        }
+
+        // Value-taking short flags whose values happen to contain 'p' must remain untouched.
+        let (untouched, envs, marker) = sanitize_worker_args_and_env(
+            ["-u", "prl1qpool", "-o", "stratum+tcp://pool:3333", "-upayload"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert_eq!(untouched.len(), 5);
+        assert!(envs.is_empty());
+        assert!(marker.is_empty());
+    }
+
+    #[test]
+    fn drain_shared_worker_ipc_handles_eof_arms_freeze_deadline_and_drains_buffered_frames() {
+        use super::{
+            drain_shared_worker_ipc_frames, next_ipc_seq, now_unix_ms, IncrementalFrameReader,
+            IpcEnvelope, WorkerToSupervisor,
+        };
+        use tominer_core::ipc::write_frame;
+
+        let mut buf = Vec::new();
+        let fault = IpcEnvelope {
+            seq: next_ipc_seq(),
+            sent_at_ms: now_unix_ms(),
+            body: WorkerToSupervisor::FaultReport {
+                pci_bus_id: "0000:01:00.0".into(),
+                driver_code: 700,
+                stage: "gemm".into(),
+                detail: "test".into(),
+            },
+        };
+        let freeze = IpcEnvelope {
+            seq: next_ipc_seq(),
+            sent_at_ms: now_unix_ms(),
+            body: WorkerToSupervisor::FreezeReport {
+                pci_bus_id: "0000:09:00.0".into(),
+                elapsed_secs: 120,
+            },
+        };
+        write_frame(&mut buf, &fault, 0).unwrap();
+        write_frame(&mut buf, &freeze, 0).unwrap();
+
+        let mut cursor = std::io::Cursor::new(buf);
+        let mut reader = IncrementalFrameReader::new();
+        let mut fault_pci = None;
+        let mut freeze_pci = None;
+        let mut freeze_deadline = None;
+
+        // Cursor hits EOF after both buffered frames; must read BOTH frames AND return false (EOF).
+        let still_open = drain_shared_worker_ipc_frames(
+            &mut reader,
+            &mut cursor,
+            &mut fault_pci,
+            &mut freeze_pci,
+            &mut freeze_deadline,
+            64,
+        );
+        assert!(!still_open, "EOF after draining buffered frames must return false");
+        assert_eq!(fault_pci.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(freeze_pci.as_deref(), Some("0000:09:00.0"));
+        assert!(
+            freeze_deadline.is_some(),
+            "FreezeReport must arm bounded force-kill deadline"
+        );
     }
 }

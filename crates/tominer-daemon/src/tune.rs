@@ -26,12 +26,10 @@ use tominer_hwmon::{
 };
 #[cfg(any(unix, windows))]
 use tominer_hwmon::OcHelperClient;
-use tominer_pearl::{
-    prepare_gpu_job_with_version, to_hal_geometry, verify_candidate, GpuHashrateMeter,
-    QualifiedProfile, SliceExecutor,
-};
+use tominer_pearl::{verify_candidate, QualifiedProfile};
 
 use crate::cli::TuneArgs;
+use crate::gpu_pipeline::{qualify_specialized_lanes, GpuExecutionPipeline};
 use crate::gpu_runtime::discover_compute_targets;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{install_signal_handlers, shutdown_requested};
@@ -48,18 +46,27 @@ pub const ENV_INTERNAL_TUNE_MEASURE_SECS: &str = "TOMINER_INTERNAL_TUNE_MEASURE_
 pub const ENV_INTERNAL_TUNE_RESULT_PATH: &str = "TOMINER_INTERNAL_TUNE_RESULT_PATH";
 
 /// Resolves `--loss` precedence (`CLI > config.toml [tuning].tune_loss_pct > TOMINER_TUNE_LOSS > 3.0`)
-/// and optional `oc_helper_socket` / `state_dir` from `config.toml` and environment variables.
+/// and optional `oc_helper_socket` / `state_dir` from `config.toml` and environment variables
+/// (`CLI > config.toml > TOMINER_* > defaults`).
 fn resolve_tune_loss_and_defaults(
     args: &TuneArgs,
 ) -> Result<(f64, PathBuf, Option<PathBuf>), (i32, String)> {
+    resolve_tune_loss_and_defaults_in(args, Path::new("."))
+}
+
+fn resolve_tune_loss_and_defaults_in(
+    args: &TuneArgs,
+    cwd: &Path,
+) -> Result<(f64, PathBuf, Option<PathBuf>), (i32, String)> {
     let env_cfg = EnvConfig::from_env().map_err(|e| (EXIT_CLI_ERROR, e.to_string()))?;
 
-    let toml_cfg = if let Some(ref path) = args.config {
+    let explicit_cfg = args.config.as_deref().or(env_cfg.config_path.as_deref());
+    let toml_cfg = if let Some(path) = explicit_cfg {
         Some(load_toml_file(path).map_err(|e| (EXIT_ERROR, e.to_string()))?)
     } else {
-        let default_cfg = Path::new("config.toml");
+        let default_cfg = cwd.join("config.toml");
         if default_cfg.is_file() {
-            load_toml_file(default_cfg).ok()
+            Some(load_toml_file(&default_cfg).map_err(|e| (EXIT_ERROR, e.to_string()))?)
         } else {
             None
         }
@@ -74,8 +81,8 @@ fn resolve_tune_loss_and_defaults(
     let state_dir = args
         .state_dir
         .clone()
-        .or_else(|| std::env::var_os("TOMINER_STATE_DIR").map(PathBuf::from))
         .or_else(|| toml_cfg.as_ref().and_then(|t| t.api.state_dir.clone()))
+        .or(env_cfg.state_dir)
         .unwrap_or_else(|| PathBuf::from("."));
 
     let oc_helper_socket = args
@@ -286,6 +293,14 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
                             exit_code = EXIT_ERROR;
                             break;
                         }
+                        Ok(res) if res.status == OcApplyStatus::SkippedUnsupported => {
+                            eprintln!(
+                                "error: OC write unsupported on {} for {:?} (platform/driver does not support hardware OC writes)",
+                                dev.pci_bus_id, stage
+                            );
+                            exit_code = EXIT_ERROR;
+                            break;
+                        }
                         Ok(_) => {}
                         Err(err) => {
                             eprintln!(
@@ -380,11 +395,32 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
 
                 if args.apply {
                     let final_spec = profile.to_oc_spec();
-                    if let Err(err) = oc_controller.apply_pinned(&pin, &final_spec) {
-                        eprintln!("warning: --apply failed: {err}");
+                    if !final_spec.has_hardware_oc() {
+                        eprintln!(
+                            "Winning profile for {} matches stock baseline; restoring stock OC",
+                            dev.pci_bus_id
+                        );
                     } else {
-                        applied_final = true;
-                        eprintln!("Applied winning tuned profile to {}", dev.pci_bus_id);
+                        match oc_controller.apply_pinned(&pin, &final_spec) {
+                            Ok(res)
+                                if matches!(
+                                    res.status,
+                                    OcApplyStatus::Applied | OcApplyStatus::NoOp
+                                ) =>
+                            {
+                                applied_final = true;
+                                eprintln!("Applied winning tuned profile to {}", dev.pci_bus_id);
+                            }
+                            Ok(res) => {
+                                eprintln!(
+                                    "warning: --apply skipped for {} ({:?})",
+                                    dev.pci_bus_id, res.status
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("warning: --apply failed: {err}");
+                            }
+                        }
                     }
                 }
                 break;
@@ -396,7 +432,12 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
         }
     }
 
-    if !applied_final {
+    if applied_final && exit_code == EXIT_OK {
+        // Retain winning tuned OC across clean exit (`Drop` will NOT roll back once
+        // `rollback_for_exit(true)` clears baselines with `no_reset_on_exit = true`).
+        oc_controller.set_no_reset_on_exit(true);
+        let _ = oc_controller.rollback_for_exit(true);
+    } else {
         let _ = oc_controller.rollback_all();
     }
 
@@ -516,7 +557,59 @@ pub fn run_tune_worker_subprocess() -> i32 {
         }
     };
 
-    // Use compact geometry in fast-test mode or <1 GiB devices; DefaultArch in production.
+    let mut compact128_mod = match dev.load_compact128_module(&target.bundle) {
+        Ok(opt) => opt,
+        Err(err) => {
+            eprintln!(
+                "warning: failed to load compact128 kernel module on {pci} ({err}); falling back to standard lane"
+            );
+            None
+        }
+    };
+
+    if !fast_test {
+        if let Err(spec_err) = qualify_specialized_lanes(
+            dev.as_ref(),
+            lane.as_ref(),
+            compact128_mod.as_ref(),
+            shadow_stream,
+            active_stream,
+        ) {
+            if let Some((art_id, mod_h)) = compact128_mod.take() {
+                eprintln!(
+                    "warning: compact128 lane '{art_id}' qualification failed on {pci} ({spec_err}); falling back to standard lane"
+                );
+                // SAFETY: Unloaded once on fallback before any pipeline kernel launch.
+                let _ = unsafe { dev.unload_module(mod_h) };
+                if let Err(fb_err) = qualify_specialized_lanes(
+                    dev.as_ref(),
+                    lane.as_ref(),
+                    None,
+                    shadow_stream,
+                    active_stream,
+                ) {
+                    // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+                    unsafe {
+                        let _ = dev.destroy_stream(shadow_stream);
+                        let _ = dev.destroy_stream(active_stream);
+                    }
+                    eprintln!("error: fallback lane qualification failed on {pci}: {fb_err}");
+                    return EXIT_GPU_FAULT;
+                }
+            } else {
+                // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+                unsafe {
+                    let _ = dev.destroy_stream(shadow_stream);
+                    let _ = dev.destroy_stream(active_stream);
+                }
+                eprintln!("error: specialized lane qualification failed on {pci}: {spec_err}");
+                return EXIT_GPU_FAULT;
+            }
+        }
+    }
+
+    // Use compact geometry in fast-test mode or <1 GiB devices; DefaultArch (auto-selecting
+    // the qualified production specialized lane) in production tuning.
     let use_compact = fast_test || target.identity.total_vram_bytes < (1024 * 1024 * 1024);
     let params = if use_compact {
         QualifiedProfile::SelfTestCompact.params()
@@ -537,59 +630,52 @@ pub fn run_tune_worker_subprocess() -> i32 {
         target_be[2] = 0x08;
     }
 
-    let gpu_job = match prepare_gpu_job_with_version(
-        dev.as_ref(),
-        lane.jobprep_module(),
-        shadow_stream,
-        &header_76b,
+    let bench_job = ActiveJob {
+        job_generation: 1,
+        job_id: "tune-bench".to_string(),
+        header_76b,
+        target_be,
+        clean_jobs: true,
+        cert_version: 3,
+        height: Some(1),
+        diff: Some(1.0),
         params,
-        3,
+    };
+
+    let mut pipeline = match GpuExecutionPipeline::new(dev.as_ref(), compact128_mod, None, false) {
+        Ok(p) => p,
+        Err(err) => {
+            // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+            unsafe {
+                let _ = dev.destroy_stream(shadow_stream);
+                let _ = dev.destroy_stream(active_stream);
+            }
+            eprintln!("error: GpuExecutionPipeline init({pci}) failed: {err}");
+            return EXIT_GPU_FAULT;
+        }
+    };
+
+    if let Err(err) = pipeline.bind_job(
+        dev.as_ref(),
+        lane.as_ref(),
+        active_stream,
+        shadow_stream,
+        bench_job,
     ) {
-        Ok(j) => j,
-        Err(err) => {
-            // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
-            unsafe {
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
-            }
-            eprintln!("error: prepare_gpu_job({pci}) failed: {err}");
-            return EXIT_GPU_FAULT;
+        pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
+        // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
+        unsafe {
+            let _ = dev.destroy_stream(shadow_stream);
+            let _ = dev.destroy_stream(active_stream);
         }
-    };
-
-    let geom = to_hal_geometry(&params);
-    let tile_cfg = lane.default_tile_config(&geom);
-    let persist_bytes = tile_cfg.a_band_bytes.min(gpu_job.noise_a_buf.bytes);
-    if persist_bytes > 0 {
-        let _ = dev.configure_l2_persistence(
-            active_stream,
-            gpu_job.noise_a_buf.ptr,
-            persist_bytes,
-            0.75,
-        );
+        eprintln!("error: GpuExecutionPipeline bind_job({pci}) failed: {err}");
+        return EXIT_GPU_FAULT;
     }
-
-    let mut slice_exec = match SliceExecutor::new(dev.as_ref(), lane.as_ref()) {
-        Ok(exec) => exec,
-        Err(err) => {
-            let _ = dev.reset_l2_persistence(active_stream);
-            gpu_job.free_all(dev.as_ref());
-            // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
-            unsafe {
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
-            }
-            eprintln!("error: SliceExecutor init({pci}) failed: {err}");
-            return EXIT_GPU_FAULT;
-        }
-    };
 
     let cancel_pinned = match dev.alloc_pinned_mapped(64) {
         Ok(p) => p,
         Err(err) => {
-            let _ = dev.reset_l2_persistence(active_stream);
-            slice_exec.free_all(dev.as_ref());
-            gpu_job.free_all(dev.as_ref());
+            pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
             // SAFETY: Streams are idle/synchronized on early exit; destroyed once.
             unsafe {
                 let _ = dev.destroy_stream(shadow_stream);
@@ -614,124 +700,79 @@ pub fn run_tune_worker_subprocess() -> i32 {
     };
     let mut bg_sampler = GpuSensorSampler::start(sampler_cfg.clone()).ok();
 
-    let search_m = params.search_m();
-    let macs_per_tile =
-        u64::from(params.rows_pattern) * u64::from(params.cols_pattern) * u64::from(params.k);
     let mut current_nonce: u64 = 1;
-    let mut next_row_start: u32 = 0;
+    let mut settle_total_hashes: u128 = 0;
 
-    // 1. Settle window: run real GPU NoisyGEMM slices to stabilize clocks & thermals.
+    // 1. Settle window: run real qualified production pipeline steps to stabilize clocks & thermals.
     let settle_deadline = Instant::now() + settle_dur;
     while !settle_dur.is_zero() && Instant::now() < settle_deadline {
-        let slice_rows = (params.rows_pattern * 8).min(search_m - next_row_start);
-        if next_row_start == 0 {
-            if let Err(err) = gpu_job.prepare_nonce_on_stream(
-                dev.as_ref(),
-                lane.jobprep_module(),
-                active_stream,
-                current_nonce,
-                3,
-            ) {
+        match pipeline.step_ping_pong(
+            dev.as_ref(),
+            active_stream,
+            shadow_stream,
+            cancel_atomic,
+            cancel_pinned.device_ptr,
+            |count| {
+                let n = count.max(1);
+                let out: Vec<u64> = (0..u64::from(n))
+                    .map(|i| current_nonce.wrapping_add(i))
+                    .collect();
+                current_nonce = current_nonce.wrapping_add(u64::from(n));
+                out
+            },
+        ) {
+            Ok(out) => {
+                settle_total_hashes = out.meter_snapshot.total_hashes;
+            }
+            Err(err) => {
                 if let Some(ref mut s) = bg_sampler {
                     s.stop();
                 }
-                let _ = dev.reset_l2_persistence(active_stream);
-                slice_exec.free_all(dev.as_ref());
-                gpu_job.free_all(dev.as_ref());
+                pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
                 // SAFETY: Streams are idle/synchronized on early exit; handles released once.
                 unsafe {
                     let _ = dev.free_pinned_mapped(cancel_pinned);
                     let _ = dev.destroy_stream(shadow_stream);
                     let _ = dev.destroy_stream(active_stream);
                 }
-                eprintln!("error: settle prepare_nonce failed on {pci}: {err}");
+                eprintln!("error: settle GPU pipeline step failed on {pci}: {err}");
                 return EXIT_GPU_FAULT;
             }
         }
-        if let Err(err) = slice_exec.execute_slice(
-            dev.as_ref(),
-            active_stream,
-            &gpu_job,
-            &target_be,
-            next_row_start,
-            slice_rows,
-            current_nonce,
-            1,
-            cancel_pinned.device_ptr,
-            0,
-        ) {
-            if let Some(ref mut s) = bg_sampler {
-                s.stop();
-            }
-            let _ = dev.reset_l2_persistence(active_stream);
-            slice_exec.free_all(dev.as_ref());
-            gpu_job.free_all(dev.as_ref());
-            // SAFETY: Streams are idle/synchronized on early exit; handles released once.
-            unsafe {
-                let _ = dev.free_pinned_mapped(cancel_pinned);
-                let _ = dev.destroy_stream(shadow_stream);
-                let _ = dev.destroy_stream(active_stream);
-            }
-            eprintln!("error: settle GPU slice failed on {pci}: {err}");
-            return EXIT_GPU_FAULT;
-        }
-        next_row_start += slice_rows;
-        if next_row_start >= search_m {
-            next_row_start = 0;
-            current_nonce = current_nonce.wrapping_add(1);
-        }
     }
 
-    // 2. Measurement window: run back-to-back GPU NoisyGEMM slices while sampling sensors.
+    // 2. Measurement window: run back-to-back production pipeline steps while sampling sensors.
     let mut temp_sum = 0.0_f64;
     let mut temp_cnt = 0_u32;
     let mut power_sum = 0.0_f64;
     let mut power_cnt = 0_u32;
     let mut last_sensor_read = Instant::now() - Duration::from_secs(1);
 
-    let mut meter = GpuHashrateMeter::new();
     let mut collected_hits: Vec<HitRecord> = Vec::with_capacity(MAX_TUNE_VERIFY_HITS);
     let mut slice_fault: Option<String> = None;
+    let mut last_meter_snap = tominer_pearl::GpuMeterSnapshot::default();
 
     let measure_start = Instant::now();
     let measure_deadline = measure_start + measure_dur;
     loop {
-        let slice_rows = (params.rows_pattern * 8).min(search_m - next_row_start);
-        let slice_tiles =
-            u64::from(slice_rows / params.rows_pattern) * u64::from(params.n / params.cols_pattern);
-
-        let slice_start = Instant::now();
-        let slice_res = (|| -> Result<Vec<HitRecord>, tominer_pearl::SelfTestError> {
-            if next_row_start == 0 {
-                gpu_job.prepare_nonce_on_stream(
-                    dev.as_ref(),
-                    lane.jobprep_module(),
-                    active_stream,
-                    current_nonce,
-                    3,
-                )?;
-            }
-            slice_exec.execute_slice(
-                dev.as_ref(),
-                active_stream,
-                &gpu_job,
-                &target_be,
-                next_row_start,
-                slice_rows,
-                current_nonce,
-                2,
-                cancel_pinned.device_ptr,
-                0,
-            )
-        })();
-        match slice_res {
-            Ok(hits) => {
-                let slice_elapsed = slice_start.elapsed();
-                if let Err(err) = meter.record_slice(slice_tiles, macs_per_tile, slice_elapsed) {
-                    slice_fault = Some(format!("hashrate meter overflow: {err}"));
-                    break;
-                }
-                for rec in hits {
+        match pipeline.step_ping_pong(
+            dev.as_ref(),
+            active_stream,
+            shadow_stream,
+            cancel_atomic,
+            cancel_pinned.device_ptr,
+            |count| {
+                let n = count.max(1);
+                let out: Vec<u64> = (0..u64::from(n))
+                    .map(|i| current_nonce.wrapping_add(i))
+                    .collect();
+                current_nonce = current_nonce.wrapping_add(u64::from(n));
+                out
+            },
+        ) {
+            Ok(out) => {
+                last_meter_snap = out.meter_snapshot;
+                for rec in out.hits {
                     if collected_hits.len() < MAX_TUNE_VERIFY_HITS {
                         collected_hits.push(rec);
                     } else {
@@ -740,7 +781,7 @@ pub fn run_tune_worker_subprocess() -> i32 {
                 }
             }
             Err(err) => {
-                slice_fault = Some(format!("GPU slice launch failed: {err}"));
+                slice_fault = Some(format!("GPU pipeline step failed: {err}"));
                 break;
             }
         }
@@ -763,12 +804,6 @@ pub fn run_tune_worker_subprocess() -> i32 {
             }
         }
 
-        next_row_start += slice_rows;
-        if next_row_start >= search_m {
-            next_row_start = 0;
-            current_nonce = current_nonce.wrapping_add(1);
-        }
-
         if Instant::now() >= measure_deadline {
             break;
         }
@@ -780,9 +815,7 @@ pub fn run_tune_worker_subprocess() -> i32 {
     }
 
     if let Some(err) = slice_fault {
-        let _ = dev.reset_l2_persistence(active_stream);
-        slice_exec.free_all(dev.as_ref());
-        gpu_job.free_all(dev.as_ref());
+        pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
         // SAFETY: Streams are idle/synchronized after trial error; handles released once.
         unsafe {
             let _ = dev.free_pinned_mapped(cancel_pinned);
@@ -811,41 +844,32 @@ pub fn run_tune_worker_subprocess() -> i32 {
     // 3. Verify collected GPU hits against CPU `pow_ref` (`verify_candidate`) off the hot loop.
     let mut pow_ref_errors: u64 = 0;
     if !collected_hits.is_empty() {
-        let bench_job = ActiveJob {
-            job_generation: 2,
-            job_id: "tune-bench".to_string(),
-            header_76b,
-            target_be,
-            clean_jobs: true,
-            cert_version: 3,
-            height: Some(1),
-            diff: Some(1.0),
-            params,
-        };
-
-        for rec in &collected_hits {
-            match gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col) {
-                Ok(proof) => {
-                    if let Err(err) = verify_candidate(&bench_job, &proof, Some(&rec.sample_words))
-                    {
-                        eprintln!(
-                            "warning: tune pow_ref rejected hit nonce=0x{:016x} ({},{}): {err}",
-                            rec.nonce, rec.tile_row, rec.tile_col
-                        );
+        if let (Some(active_job), Some(active_gpu_job)) =
+            (pipeline.active_job(), pipeline.active_gpu_job())
+        {
+            for rec in &collected_hits {
+                match active_gpu_job.open_plain_proof(rec.nonce, rec.tile_row, rec.tile_col) {
+                    Ok(proof) => {
+                        if let Err(err) =
+                            verify_candidate(active_job, &proof, Some(&rec.sample_words))
+                        {
+                            eprintln!(
+                                "warning: tune pow_ref rejected hit nonce=0x{:016x} ({},{}): {err}",
+                                rec.nonce, rec.tile_row, rec.tile_col
+                            );
+                            pow_ref_errors = pow_ref_errors.saturating_add(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("warning: tune failed to open PlainProof for {pci}: {e}");
                         pow_ref_errors = pow_ref_errors.saturating_add(1);
                     }
-                }
-                Err(e) => {
-                    eprintln!("warning: tune failed to open PlainProof for {pci}: {e}");
-                    pow_ref_errors = pow_ref_errors.saturating_add(1);
                 }
             }
         }
     }
 
-    let _ = dev.reset_l2_persistence(active_stream);
-    slice_exec.free_all(dev.as_ref());
-    gpu_job.free_all(dev.as_ref());
+    pipeline.teardown(dev.as_ref(), active_stream, shadow_stream);
     // SAFETY: Trial streams are idle/synchronized; handles released once on exit.
     unsafe {
         let _ = dev.free_pinned_mapped(cancel_pinned);
@@ -853,12 +877,14 @@ pub fn run_tune_worker_subprocess() -> i32 {
         let _ = dev.destroy_stream(active_stream);
     }
 
-    let meter_snap = meter.snapshot();
     let elapsed_secs = measure_elapsed.as_secs_f64();
-    let hashrate_hs = if elapsed_secs > 0.0 && meter_snap.total_hashes > 0 {
-        (meter_snap.total_hashes as f64) / elapsed_secs
+    let measure_hashes = last_meter_snap
+        .total_hashes
+        .saturating_sub(settle_total_hashes);
+    let hashrate_hs = if elapsed_secs > 0.0 && measure_hashes > 0 {
+        (measure_hashes as f64) / elapsed_secs
     } else {
-        meter_snap.hashrate_instant_hs
+        last_meter_snap.hashrate_instant_hs
     };
 
     let meas = StepMeasurement {
@@ -1121,5 +1147,59 @@ mod tests {
         assert!(settle + measure <= Duration::from_secs(2));
         assert_eq!(settle, Duration::from_secs(1));
         assert_eq!(measure, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn tune_config_precedence_and_parse_error_surfacing() {
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+schema_version = 1
+[api]
+state_dir = "/tmp/from-toml-state"
+[tuning]
+tune_loss_pct = 5.5
+"#,
+        )
+        .unwrap();
+
+        std::env::set_var("TOMINER_STATE_DIR", "/tmp/from-env-state");
+        std::env::remove_var("TOMINER_CONFIG");
+        let args = TuneArgs {
+            device: "0".into(),
+            config: Some(cfg_path.clone()),
+            loss: None,
+            step_secs: 30,
+            temp_limit: 80,
+            state_dir: None,
+            output: None,
+            oc_helper_socket: None,
+            allow_unmonitored: false,
+            apply: false,
+        };
+        let (loss, state_dir, _) = resolve_tune_loss_and_defaults_in(&args, dir.path()).unwrap();
+        std::env::remove_var("TOMINER_STATE_DIR");
+        assert!((loss - 5.5).abs() < 1e-9);
+        assert_eq!(
+            state_dir,
+            PathBuf::from("/tmp/from-toml-state"),
+            "config.toml [api].state_dir must take precedence over TOMINER_STATE_DIR"
+        );
+
+        // Malformed ./config.toml must surface parse error instead of silently returning None.
+        let bad_dir = tempfile::tempdir().unwrap();
+        fs::write(bad_dir.path().join("config.toml"), "not valid = [toml").unwrap();
+        let implicit_args = TuneArgs {
+            config: None,
+            ..args
+        };
+        let err = resolve_tune_loss_and_defaults_in(&implicit_args, bad_dir.path()).unwrap_err();
+        assert_eq!(err.0, EXIT_ERROR);
     }
 }

@@ -51,16 +51,18 @@ use tominer_stratum::{
 use tracing::{debug, error, info, warn};
 
 use crate::cli::{DaemonRuntimeOpts, RunArgs};
-use crate::gpu_runtime::{gpu_selected_by_config, select_rig_reported_hs};
+use crate::gpu_runtime::{
+    gpu_selected_by_config, select_rig_reported_hs, tick_rig_hashrate_windows, RigHashrateWindows,
+};
 use crate::hotkeys;
 use crate::hwmon_wiring;
 #[path = "ipc_transport.rs"]
 pub(crate) mod ipc_transport;
 use crate::list_devices::discover_devices;
 use crate::supervisor::{
-    effective_clean_run_secs, effective_max_reconfigs_per_hour, effective_stale_log_secs,
-    install_signal_handlers, next_ipc_seq, now_unix_ms, now_unix_secs, prune_reconfig_window,
-    purge_stale_reports, read_fault_report_pci, read_freeze_report_pci,
+    effective_clean_run_secs, effective_freeze_kill_grace, effective_max_reconfigs_per_hour,
+    effective_stale_log_secs, install_signal_handlers, next_ipc_seq, now_unix_ms, now_unix_secs,
+    prune_reconfig_window, purge_stale_reports, read_fault_report_pci, read_freeze_report_pci,
     run_reboot_hook_if_configured, run_startup_hook_if_configured, run_watchdog_hook_if_configured,
     shutdown_requested, spawn_worker_process, WorkerSpawnSpec, SHUTDOWN_GRACE_SECS,
 };
@@ -92,6 +94,9 @@ struct ManagedSlot {
     last_sent_pause_mask: u8,
     last_ipc_fault_pci: Option<String>,
     last_ipc_freeze_pci: Option<String>,
+    freeze_kill_deadline: Option<Instant>,
+    forced_freeze_kill: bool,
+    needs_oc_reapply: bool,
 }
 
 enum BrokerIpcEvent {
@@ -346,6 +351,9 @@ async fn run_isolated_broker_async(
                 last_sent_pause_mask: 0,
                 last_ipc_fault_pci: None,
                 last_ipc_freeze_pci: None,
+                freeze_kill_deadline: None,
+                forced_freeze_kill: false,
+                needs_oc_reapply: false,
             }
         })
         .collect();
@@ -477,7 +485,12 @@ async fn run_isolated_broker_async(
             oc_specs,
             daemon_opts.no_internal_nvml,
         ) {
-            Ok(m) => Arc::new(Mutex::new(m)),
+            Ok(mut m) => {
+                if let Some(ref mut oc) = m {
+                    oc.attach_safety_loop(&safety_loop);
+                }
+                Arc::new(Mutex::new(m))
+            }
             Err(err) => {
                 error!("{err}");
                 if let Some(ref mut sampler) = sensor_sampler {
@@ -486,6 +499,10 @@ async fn run_isolated_broker_async(
                 return EXIT_ERROR;
             }
         };
+        let oc_runner = Arc::new(hwmon_wiring::OcBackgroundRunner::spawn(Arc::clone(
+            &oc_manager,
+        )));
+        let rig_hashrate_windows = Arc::new(Mutex::new(RigHashrateWindows::new()));
 
         // 1. Start the single Stratum PoolManager.
         let (challenge_tx, mut challenge_rx) = mpsc::channel::<ChallengeDispatchMsg>(16);
@@ -521,10 +538,15 @@ async fn run_isolated_broker_async(
                 .unwrap_or_default();
             let oc_for_apply = Arc::clone(&oc_manager);
             let oc_for_reset = Arc::clone(&oc_manager);
+            let run_args_for_val = run_args.clone();
+            let cwd_for_val = cwd.to_path_buf();
 
             let inner_bridge = DefaultControlBridge::new(Arc::clone(&snapshot))
                 .with_pause_table(Arc::clone(&pause_table))
                 .with_seed_oc_map(initial_oc_map)
+                .with_config_validator(move |candidate| {
+                    run_args_for_val.validate_candidate_overlay(&cwd_for_val, candidate)
+                })
                 .with_oc_callbacks(
                     move |entries| {
                         let mut guard = oc_for_apply.lock().map_err(|_| {
@@ -600,6 +622,12 @@ async fn run_isolated_broker_async(
                 while waited < ramp {
                     if shutdown_requested() {
                         terminate_all_slots(&mut slots, ShutdownReason::Signal).await;
+                        oc_runner
+                            .rollback_for_exit_async(EXIT_OK, Duration::from_secs(10))
+                            .await;
+                        if let Some(ref mut sampler) = sensor_sampler {
+                            sampler.stop();
+                        }
                         shutdown_control_plane(
                             &pool_handle,
                             pool_task,
@@ -656,6 +684,8 @@ async fn run_isolated_broker_async(
         safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut oc_heartbeat_tick = tokio::time::interval(Duration::from_secs(4));
         oc_heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut hashrate_window_tick = tokio::time::interval(Duration::from_secs(1));
+        hashrate_window_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut status_tick = if cfg.status_interval_secs > 0 {
             let first = Duration::from_secs(cfg.status_interval_secs.min(15));
             let period = Duration::from_secs(cfg.status_interval_secs);
@@ -669,22 +699,40 @@ async fn run_isolated_broker_async(
         let mut tips_engine = tips::TipsEngine::from_resolved(&cfg);
 
         let mut reload_requested = false;
+        let mut emergency_thermal_shutdown = false;
         let mut exit_code_override: Option<i32> = None;
+        let mut hook_tasks: Vec<JoinHandle<()>> = Vec::new();
+        let mut delayed_reapply_tasks: Vec<JoinHandle<()>> = Vec::new();
 
         'broker_epoch: loop {
             tokio::select! {
                 Some(ev) = ipc_event_rx.recv() => {
-                    handle_ipc_event(
+                    if let Some(ready_pci) = handle_ipc_event(
                         ev,
                         &mut slots,
                         &snapshot,
+                        &rig_hashrate_windows,
                         &pause_table,
                         &pool_handle,
                         active_job.as_ref(),
                         &last_params,
                         session_salt,
                         &mut pending_challenges,
-                    );
+                    ) {
+                        // M5: Respawned isolated worker reported ready after single-GPU fault/freeze;
+                        // re-apply its configured per-GPU OC asynchronously via FIFO OcBackgroundRunner.
+                        if cfg.gpu_core_delay_secs == 0 {
+                            oc_runner.enqueue_reapply_device(ready_pci, true);
+                        } else {
+                            oc_runner.enqueue_reapply_device(ready_pci.clone(), false);
+                            let delay = Duration::from_secs(cfg.gpu_core_delay_secs);
+                            let oc_bg = Arc::clone(&oc_runner);
+                            delayed_reapply_tasks.push(tokio::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                oc_bg.enqueue_delayed_core_device(ready_pci);
+                            }));
+                        }
+                    }
                 }
 
                 Ok(()) = job_rx.changed() => {
@@ -765,11 +813,13 @@ async fn run_isolated_broker_async(
                 }
 
                 _ = oc_heartbeat_tick.tick() => {
-                    if let Ok(guard) = oc_manager.lock() {
-                        if let Some(ref oc) = *guard {
-                            oc.heartbeat();
-                        }
-                    }
+                    oc_runner.trigger_heartbeat();
+                }
+
+                _ = hashrate_window_tick.tick() => {
+                    tick_rig_hashrate_windows(&snapshot, &rig_hashrate_windows);
+                    hook_tasks.retain(|h| !h.is_finished());
+                    delayed_reapply_tasks.retain(|h| !h.is_finished());
                 }
 
                 _ = safety_tick.tick() => {
@@ -782,37 +832,24 @@ async fn run_isolated_broker_async(
                             gpus: Vec::new(),
                         }));
                     let outcome = safety_loop.tick(now_unix_secs(), &sensor_snap);
-                    let emergency = if let Ok(mut guard) = oc_manager.lock() {
-                        if let Some(ref mut oc) = *guard {
-                            oc.apply_tick_outcome(&outcome, &pool_handle)
-                        } else {
-                            hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
-                            outcome.emergency_shutdown.clone()
-                        }
-                    } else {
-                        hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
-                        outcome.emergency_shutdown.clone()
-                    };
+                    hwmon_wiring::apply_schedule_pool_state(&outcome, &pool_handle);
                     sync_pause_masks(&mut slots, &pause_table, &pool_handle);
                     if cfg.report_stats {
                         pool_handle.set_stats_payload(build_mining_stats_payload(&snapshot.load()));
                     }
-                    if let Some(trig) = emergency {
+                    if let Some(trig) = outcome.emergency_shutdown.clone() {
                         error!(
                             gpu_id = trig.gpu_id,
                             pci = %trig.pci_bus_id,
                             temp_c = trig.temperature_c,
                             threshold_c = trig.threshold_c,
-                            "emergency thermal shutdown triggered in broker"
+                            "emergency thermal shutdown triggered in broker; terminating workers before OC rollback"
                         );
-                        if let Ok(mut guard) = oc_manager.lock() {
-                            if let Some(ref mut oc) = *guard {
-                                oc.rollback_all();
-                            }
-                        }
+                        emergency_thermal_shutdown = true;
                         exit_code_override = Some(EXIT_OK);
                         break 'broker_epoch;
                     }
+                    oc_runner.enqueue_safety_outcome(outcome);
                     if let Some(tip) = tips_engine.poll(started_at.elapsed().as_secs()) {
                         info!("{tip}");
                     }
@@ -852,7 +889,9 @@ async fn run_isolated_broker_async(
                         &mut share_attribution,
                     );
 
-                    // Poll child exit statuses without blocking sibling GPUs.
+                    // Poll child exit statuses (and enforce bounded FreezeReport kill deadlines)
+                    // without blocking sibling GPUs.
+                    let now_tick = Instant::now();
                     let mut exited_indices = Vec::new();
                     for (idx, slot) in slots.iter_mut().enumerate() {
                         let Some(ref mut child) = slot.child else {
@@ -860,7 +899,18 @@ async fn run_isolated_broker_async(
                         };
                         match child.try_wait() {
                             Ok(Some(status)) => exited_indices.push((idx, Ok(status))),
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if slot.freeze_kill_deadline.is_some_and(|dl| now_tick >= dl) {
+                                    warn!(
+                                        pci = %slot.pci,
+                                        "isolated worker did not exit within grace period after FreezeReport; force-killing"
+                                    );
+                                    let _ = child.kill();
+                                    let wait_res = child.wait();
+                                    slot.forced_freeze_kill = true;
+                                    exited_indices.push((idx, wait_res));
+                                }
+                            }
                             Err(err) => exited_indices.push((idx, Err(err))),
                         }
                     }
@@ -874,6 +924,7 @@ async fn run_isolated_broker_async(
                             &mut ipc_event_rx,
                             &mut slots,
                             &snapshot,
+                            &rig_hashrate_windows,
                             &pause_table,
                             &pool_handle,
                             active_job.as_ref(),
@@ -883,7 +934,7 @@ async fn run_isolated_broker_async(
                         )
                         .await;
 
-                        {
+                        let was_forced_freeze_kill = {
                             let slot = &mut slots[idx];
                             slot.child = None;
                             #[cfg(windows)]
@@ -896,7 +947,11 @@ async fn run_isolated_broker_async(
                             }
                             slot.ready = false;
                             slot.last_hashrate_hs = 0.0;
-                        }
+                            slot.freeze_kill_deadline = None;
+                            let forced = slot.forced_freeze_kill;
+                            slot.forced_freeze_kill = false;
+                            forced
+                        };
 
                         // Reassign any pending challenge that was running on this exited worker.
                         requeue_slot_challenges(
@@ -912,6 +967,7 @@ async fn run_isolated_broker_async(
                             Err(err) => {
                                 error!(pci = %slot.pci, error = %err, "try_wait failed; retiring GPU slot");
                                 slot.retired = true;
+                                safety_loop.set_gpu_retired(&slot.pci_bus_id, true);
                                 update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
                                     g.status = GpuLifecycleState::Retired;
                                     g.hashrate = 0.0;
@@ -924,7 +980,11 @@ async fn run_isolated_broker_async(
                         let fault_path = slot.fault_report_path.clone();
                         let freeze_path = slot.freeze_report_path.clone();
                         let elapsed_secs = slot.spawned_at.elapsed().as_secs();
-                        let classification = classify_wait_status(status);
+                        let classification = if was_forced_freeze_kill {
+                            ExitClassification::FreezeWatchdog
+                        } else {
+                            classify_wait_status(status)
+                        };
 
                         match classification {
                             ExitClassification::Clean => {
@@ -941,6 +1001,7 @@ async fn run_isolated_broker_async(
                             | ExitClassification::AllGpusRetired
                             | ExitClassification::UnknownAbnormal(_) => {
                                 slot.retired = true;
+                                safety_loop.set_gpu_retired(&slot.pci_bus_id, true);
                                 update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
                                     g.status = GpuLifecycleState::Retired;
                                     g.hashrate = 0.0;
@@ -950,12 +1011,9 @@ async fn run_isolated_broker_async(
                                 });
                             }
                             ExitClassification::GpuFault | ExitClassification::Signal(_) => {
-                                // Roll back ONLY the faulted GPU's OC so healthy sibling GPUs stay untouched.
-                                if let Ok(mut guard) = oc_manager.lock() {
-                                    if let Some(ref mut oc) = *guard {
-                                        oc.rollback_device(&slot.pci);
-                                    }
-                                }
+                                // Roll back ONLY the faulted GPU's OC asynchronously so healthy
+                                // sibling GPUs and the broker select! loop stay uninterrupted.
+                                let rollback_rx = oc_runner.enqueue_rollback_device(slot.pci.clone());
                                 let _ = purge_stale_reports(
                                     &cfg.state_dir,
                                     effective_stale_log_secs(),
@@ -973,8 +1031,21 @@ async fn run_isolated_broker_async(
                                 slot.vram_quarantine_required = true;
 
                                 if slot.fault_count > daemon_opts.max_gpu_restarts {
-                                    run_reboot_hook_if_configured(&cfg, "fault", &failed_pci);
+                                    let cfg_hook = cfg.clone();
+                                    let failed_pci_hook = failed_pci.clone();
+                                    hook_tasks.push(tokio::spawn(async move {
+                                        let _ = rollback_rx.await;
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            run_reboot_hook_if_configured(
+                                                &cfg_hook,
+                                                "fault",
+                                                &failed_pci_hook,
+                                            );
+                                        })
+                                        .await;
+                                    }));
                                     slot.retired = true;
+                                    safety_loop.set_gpu_retired(&slot.pci_bus_id, true);
                                     update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
                                         g.status = GpuLifecycleState::Retired;
                                         g.hashrate = 0.0;
@@ -983,6 +1054,7 @@ async fn run_isolated_broker_async(
                                         }
                                     });
                                 } else {
+                                    slot.needs_oc_reapply = true;
                                     spawn_seq = spawn_seq.wrapping_add(1);
                                     worker_gen_seq = worker_gen_seq.wrapping_add(1);
                                     update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
@@ -1002,7 +1074,9 @@ async fn run_isolated_broker_async(
                                             error = %err,
                                             "failed to respawn isolated worker after fault"
                                         );
+                                        slot.needs_oc_reapply = false;
                                         slot.retired = true;
+                                        safety_loop.set_gpu_retired(&slot.pci_bus_id, true);
                                         update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
                                             g.status = GpuLifecycleState::Retired;
                                             g.hashrate = 0.0;
@@ -1012,13 +1086,10 @@ async fn run_isolated_broker_async(
                                 }
                             }
                             ExitClassification::FreezeWatchdog => {
-                                // Execute single-GPU OC rollback FIRST before invoking any external watchdog script,
-                                // leaving healthy sibling GPUs' OC untouched.
-                                if let Ok(mut guard) = oc_manager.lock() {
-                                    if let Some(ref mut oc) = *guard {
-                                        oc.rollback_device(&slot.pci);
-                                    }
-                                }
+                                // Execute single-GPU OC rollback FIRST asynchronously before invoking
+                                // any external watchdog/reboot hook via `spawn_blocking`, leaving
+                                // healthy sibling GPUs and the 4 s `oc_heartbeat_tick` completely unblocked.
+                                let rollback_rx = oc_runner.enqueue_rollback_device(slot.pci.clone());
                                 let _ = purge_stale_reports(
                                     &cfg.state_dir,
                                     effective_stale_log_secs(),
@@ -1026,7 +1097,6 @@ async fn run_isolated_broker_async(
                                 let failed_pci = read_freeze_report_pci(&freeze_path)
                                     .or_else(|| slot.last_ipc_freeze_pci.take())
                                     .unwrap_or_else(|| slot.pci.clone());
-                                run_watchdog_hook_if_configured(&cfg, &failed_pci, elapsed_secs);
 
                                 if elapsed_secs >= effective_clean_run_secs() {
                                     slot.fault_count = 0;
@@ -1036,9 +1106,32 @@ async fn run_isolated_broker_async(
                                 slot.restart_epoch = slot.restart_epoch.wrapping_add(1);
                                 slot.vram_quarantine_required = false;
 
-                                if slot.freeze_count > daemon_opts.max_gpu_restarts {
-                                    run_reboot_hook_if_configured(&cfg, "freeze", &failed_pci);
+                                let budget_exhausted =
+                                    slot.freeze_count > daemon_opts.max_gpu_restarts;
+                                let cfg_hook = cfg.clone();
+                                let failed_pci_hook = failed_pci.clone();
+                                hook_tasks.push(tokio::spawn(async move {
+                                    let _ = rollback_rx.await;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        run_watchdog_hook_if_configured(
+                                            &cfg_hook,
+                                            &failed_pci_hook,
+                                            elapsed_secs,
+                                        );
+                                        if budget_exhausted {
+                                            run_reboot_hook_if_configured(
+                                                &cfg_hook,
+                                                "freeze",
+                                                &failed_pci_hook,
+                                            );
+                                        }
+                                    })
+                                    .await;
+                                }));
+
+                                if budget_exhausted {
                                     slot.retired = true;
+                                    safety_loop.set_gpu_retired(&slot.pci_bus_id, true);
                                     update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
                                         g.status = GpuLifecycleState::Retired;
                                         g.hashrate = 0.0;
@@ -1047,6 +1140,7 @@ async fn run_isolated_broker_async(
                                         }
                                     });
                                 } else {
+                                    slot.needs_oc_reapply = true;
                                     spawn_seq = spawn_seq.wrapping_add(1);
                                     worker_gen_seq = worker_gen_seq.wrapping_add(1);
                                     update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
@@ -1066,7 +1160,9 @@ async fn run_isolated_broker_async(
                                             error = %err,
                                             "failed to respawn isolated worker after freeze"
                                         );
+                                        slot.needs_oc_reapply = false;
                                         slot.retired = true;
+                                        safety_loop.set_gpu_retired(&slot.pci_bus_id, true);
                                         update_gpu_in_snapshot(&snapshot, slot.slot_idx, |g| {
                                             g.status = GpuLifecycleState::Retired;
                                             g.hashrate = 0.0;
@@ -1106,18 +1202,8 @@ async fn run_isolated_broker_async(
         if let Some(ref mut guard) = hotkeys_guard {
             guard.stop();
         }
-        if let Ok(mut guard) = oc_manager.lock() {
-            if let Some(ref mut oc) = *guard {
-                let teardown_code = if reload_requested {
-                    EXIT_CONFIG_RELOAD
-                } else {
-                    exit_code_override.unwrap_or(EXIT_OK)
-                };
-                oc.rollback_for_exit(teardown_code);
-            }
-        }
-        if let Some(ref mut sampler) = sensor_sampler {
-            sampler.stop();
+        for t in delayed_reapply_tasks.drain(..) {
+            t.abort();
         }
 
         if let Some(code) = exit_code_override {
@@ -1126,7 +1212,23 @@ async fn run_isolated_broker_async(
                 EXIT_ALL_GPUS_RETIRED => ShutdownReason::AllGpusRetired,
                 _ => ShutdownReason::SupervisorShutdown,
             };
+            // H5: Terminate ALL isolated worker slots BEFORE executing OC rollback so power/clock
+            // limits are never removed while GPUs are under 100% compute load.
             terminate_all_slots(&mut slots, reason).await;
+            if emergency_thermal_shutdown {
+                oc_runner.rollback_all_async(Duration::from_secs(10)).await;
+            } else {
+                oc_runner
+                    .rollback_for_exit_async(code, Duration::from_secs(10))
+                    .await;
+            }
+            if let Some(ref mut sampler) = sensor_sampler {
+                sampler.stop();
+            }
+            // Wait briefly for any in-flight watchdog/reboot hook spawned before exit.
+            for task in hook_tasks.drain(..) {
+                let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+            }
             let drain_secs = if code == EXIT_ALL_GPUS_RETIRED {
                 DRAIN_ALL_RETIRED_SECS
             } else {
@@ -1147,6 +1249,12 @@ async fn run_isolated_broker_async(
             prune_reconfig_window(&mut reconfig_timestamps);
             if (reconfig_timestamps.len() as u32) >= effective_max_reconfigs_per_hour() {
                 terminate_all_slots(&mut slots, ShutdownReason::SupervisorShutdown).await;
+                oc_runner
+                    .rollback_for_exit_async(EXIT_ERROR, Duration::from_secs(10))
+                    .await;
+                if let Some(ref mut sampler) = sensor_sampler {
+                    sampler.stop();
+                }
                 shutdown_control_plane(
                     &pool_handle,
                     pool_task,
@@ -1164,7 +1272,14 @@ async fn run_isolated_broker_async(
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
 
+            // H5: Terminate ALL isolated worker slots BEFORE rolling back OC on config reload.
             terminate_all_slots(&mut slots, ShutdownReason::ApiConfigReload).await;
+            oc_runner
+                .rollback_for_exit_async(EXIT_CONFIG_RELOAD, Duration::from_secs(10))
+                .await;
+            if let Some(ref mut sampler) = sensor_sampler {
+                sampler.stop();
+            }
             shutdown_control_plane(
                 &pool_handle,
                 pool_task,
@@ -1202,13 +1317,14 @@ fn handle_ipc_event(
     ev: BrokerIpcEvent,
     slots: &mut [ManagedSlot],
     snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    rig_hashrate_windows: &Arc<Mutex<RigHashrateWindows>>,
     pause_table: &Arc<RigPauseTable>,
     pool_handle: &PoolManagerHandle,
     active_job: Option<&ActiveJob>,
     last_params: &PearlMiningParams,
     session_salt: u8,
     pending_challenges: &mut HashMap<u64, PendingChallenge>,
-) {
+) -> Option<PciBusId> {
     match ev {
         BrokerIpcEvent::Eof {
             slot_idx,
@@ -1219,22 +1335,27 @@ fn handle_ipc_event(
                     slot.ipc_reader_open = false;
                 }
             }
+            None
         }
         BrokerIpcEvent::Message {
             slot_idx,
             worker_gen,
             body,
         } => {
-            let Some(slot) = slots.get_mut(slot_idx) else {
-                return;
-            };
+            let slot = slots.get_mut(slot_idx)?;
             if slot.worker_gen != worker_gen {
-                return;
+                return None;
             }
 
             match body {
                 WorkerToSupervisor::WorkerReady { devices, .. } => {
                     slot.ready = true;
+                    let reapply_pci = if slot.needs_oc_reapply {
+                        slot.needs_oc_reapply = false;
+                        Some(slot.pci_bus_id.clone())
+                    } else {
+                        None
+                    };
                     let dev_desc = devices
                         .iter()
                         .find(|d| d.pci_bus_id == slot.pci_bus_id)
@@ -1306,6 +1427,7 @@ fn handle_ipc_event(
                     if let Some(job) = active_job {
                         send_assign_job_to_slot(slot, job, session_salt);
                     }
+                    reapply_pci
                 }
 
                 WorkerToSupervisor::TelemetryHeartbeat {
@@ -1321,6 +1443,7 @@ fn handle_ipc_event(
                     let is_paused = mask.is_some_and(|m| m.is_paused());
                     let paused_by = mask.map(|m| m.active_reasons()).unwrap_or_default();
 
+                    let mut observed_total_hs = 0.0_f64;
                     snapshot.rcu(|cur| {
                         let mut next = (**cur).clone();
                         if let Some(g) = next.gpus.get_mut(slot_idx) {
@@ -1350,11 +1473,8 @@ fn handle_ipc_event(
                             .filter(|g| g.status != GpuLifecycleState::Retired)
                             .map(|g| g.hashrate)
                             .sum();
+                        observed_total_hs = total_hs;
                         next.hashrate = total_hs;
-                        next.hashrate_1m = total_hs;
-                        next.hashrate_15m = total_hs;
-                        next.hashrate_1h = total_hs;
-                        next.hashrate_6h = total_hs;
                         next.hashrate_per_watt = next
                             .power_w
                             .filter(|&w| w.is_finite() && w > 0.0)
@@ -1371,6 +1491,19 @@ fn handle_ipc_event(
                         }
                         next
                     });
+                    if let Ok(mut w) = rig_hashrate_windows.lock() {
+                        let (h1m, h15m, h1h, h6h) = w.observe(observed_total_hs, Instant::now());
+                        drop(w);
+                        snapshot.rcu(|cur| {
+                            let mut next = (**cur).clone();
+                            next.hashrate_1m = h1m;
+                            next.hashrate_15m = h15m;
+                            next.hashrate_1h = h1h;
+                            next.hashrate_6h = h6h;
+                            next
+                        });
+                    }
+                    None
                 }
 
                 WorkerToSupervisor::VerifiedShare {
@@ -1412,6 +1545,7 @@ fn handle_ipc_event(
                             );
                         }
                     }
+                    None
                 }
 
                 WorkerToSupervisor::ChallengeResponse {
@@ -1429,6 +1563,7 @@ fn handle_ipc_event(
                             });
                         }
                     }
+                    None
                 }
 
                 WorkerToSupervisor::GpuStateChanged { state, error, .. } => {
@@ -1454,6 +1589,7 @@ fn handle_ipc_event(
                         }
                         next
                     });
+                    None
                 }
 
                 WorkerToSupervisor::FaultReport {
@@ -1472,6 +1608,7 @@ fn handle_ipc_event(
                         }
                         next
                     });
+                    None
                 }
 
                 WorkerToSupervisor::FreezeReport {
@@ -1479,6 +1616,9 @@ fn handle_ipc_event(
                     elapsed_secs,
                 } => {
                     slot.last_ipc_freeze_pci = Some(pci_bus_id);
+                    if slot.freeze_kill_deadline.is_none() {
+                        slot.freeze_kill_deadline = Some(Instant::now() + effective_freeze_kill_grace());
+                    }
                     snapshot.rcu(|cur| {
                         let mut next = (**cur).clone();
                         if let Some(g) = next.gpus.get_mut(slot_idx) {
@@ -1488,6 +1628,7 @@ fn handle_ipc_event(
                         }
                         next
                     });
+                    None
                 }
 
                 WorkerToSupervisor::DrainComplete {
@@ -1500,10 +1641,12 @@ fn handle_ipc_event(
                         dropped_shares,
                         "isolated worker drain complete"
                     );
+                    None
                 }
 
                 WorkerToSupervisor::Pong { nonce } => {
                     debug!(pci = %slot.pci, nonce, "worker pong");
+                    None
                 }
             }
         }
@@ -1517,6 +1660,7 @@ async fn drain_slot_ipc_before_reap(
     ipc_event_rx: &mut mpsc::UnboundedReceiver<BrokerIpcEvent>,
     slots: &mut [ManagedSlot],
     snapshot: &Arc<ArcSwap<RigRuntimeSnapshot>>,
+    rig_hashrate_windows: &Arc<Mutex<RigHashrateWindows>>,
     pause_table: &Arc<RigPauseTable>,
     pool_handle: &PoolManagerHandle,
     active_job: Option<&ActiveJob>,
@@ -1530,17 +1674,20 @@ async fn drain_slot_ipc_before_reap(
         .is_some_and(|s| s.worker_gen == worker_gen && s.ipc_reader_open)
     {
         match tokio::time::timeout_at(deadline, ipc_event_rx.recv()).await {
-            Ok(Some(ev)) => handle_ipc_event(
-                ev,
-                slots,
-                snapshot,
-                pause_table,
-                pool_handle,
-                active_job,
-                last_params,
-                session_salt,
-                pending_challenges,
-            ),
+            Ok(Some(ev)) => {
+                let _ = handle_ipc_event(
+                    ev,
+                    slots,
+                    snapshot,
+                    rig_hashrate_windows,
+                    pause_table,
+                    pool_handle,
+                    active_job,
+                    last_params,
+                    session_salt,
+                    pending_challenges,
+                );
+            }
             _ => break,
         }
     }
@@ -1801,6 +1948,8 @@ fn spawn_slot(
     slot.freeze_report_path = spawned.freeze_report_path;
     slot.spawned_at = Instant::now();
     slot.last_sent_pause_mask = 0;
+    slot.freeze_kill_deadline = None;
+    slot.forced_freeze_kill = false;
 
     #[cfg(unix)]
     {

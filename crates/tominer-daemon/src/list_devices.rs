@@ -14,7 +14,7 @@ use tominer_core::exit_codes::{EXIT_ERROR, EXIT_OK};
 #[cfg(target_os = "linux")]
 use tominer_core::types::{ComputeBackendKind, DeviceVendor, PciBusId};
 use tominer_core::types::{DeviceDescriptor, DeviceListReport};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use tominer_hal::Vendor;
 
 #[cfg(target_os = "linux")]
@@ -38,11 +38,13 @@ struct KfdNodeInfo {
 pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDescriptor> {
     if let Ok(inv) = tominer_hal::GpuInventory::discover(disable_nvidia, disable_amd) {
         if !inv.gpus.is_empty() {
-            #[cfg(target_os = "windows")]
-            let nvml_available =
-                !disable_nvidia && tominer_hwmon::nvml::NvmlBackend::try_open().is_some();
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let nvml_available = !disable_nvidia
+                && inv.gpus.iter().any(|g| g.identity.vendor == Vendor::Nvidia)
+                && tominer_hwmon::nvml::NvmlBackend::try_open().is_some();
             #[cfg(target_os = "windows")]
             let adl2_available = !disable_amd
+                && inv.gpus.iter().any(|g| g.identity.vendor == Vendor::Amd)
                 && matches!(tominer_hwmon::adl2::Adl2Backend::try_open(), Ok(Some(_)));
 
             return inv
@@ -50,9 +52,12 @@ pub fn discover_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<DeviceDe
                 .into_iter()
                 .map(|g| {
                     #[cfg(target_os = "linux")]
-                    let telem = has_hwmon_or_drm(
-                        &Path::new("/sys/bus/pci/devices").join(g.identity.pci_bdf.to_string()),
-                    );
+                    let telem = match g.identity.vendor {
+                        Vendor::Nvidia => nvml_available,
+                        Vendor::Amd => has_hwmon_or_drm(
+                            &Path::new("/sys/bus/pci/devices").join(g.identity.pci_bdf.to_string()),
+                        ),
+                    };
                     #[cfg(target_os = "windows")]
                     let telem = match g.identity.vendor {
                         Vendor::Nvidia => nvml_available,
@@ -164,6 +169,7 @@ fn discover_linux_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<Device
     pci_dirs.sort_by(|(a, _), (b, _)| a.cmp(b));
 
     let mut devices = Vec::new();
+    let mut nvml_available_cache: Option<bool> = None;
     for (pci, dev_path) in pci_dirs {
         let Some(vendor_id) = read_hex_u16(&dev_path.join("vendor")) else {
             continue;
@@ -205,7 +211,13 @@ fn discover_linux_devices(disable_amd: bool, disable_nvidia: bool) -> Vec<Device
             }
         };
 
-        let telemetry_available = has_hwmon_or_drm(&dev_path);
+        let telemetry_available = match vendor {
+            DeviceVendor::Nvidia => {
+                *nvml_available_cache
+                    .get_or_insert_with(|| tominer_hwmon::nvml::NvmlBackend::try_open().is_some())
+            }
+            DeviceVendor::Amd => has_hwmon_or_drm(&dev_path),
+        };
         let id = devices.len() as u32;
         devices.push(DeviceDescriptor {
             id,

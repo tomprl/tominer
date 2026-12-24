@@ -6,23 +6,26 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tominer_api::{ControlError, OcApplyResponse};
 use tominer_core::config::{
-    OverlayFanSetting, OverlayGpuOc, PowerLimit, ResolvedConfig, ResolvedGpuOverride,
+    ConfigSource, OverlayFanSetting, OverlayGpuOc, PowerLimit, ResolvedConfig, ResolvedGpuOverride,
 };
 use tominer_core::exit_codes::EXIT_OK;
 use tominer_core::pause_mask::RigPauseTable;
 use tominer_core::schedule::GpuSchedule;
 use tominer_core::types::{GpuRuntimeSnapshot, PciBusId, RigRuntimeSnapshot};
 use tominer_hwmon::{
-    format_dry_run_table, resolve_oc_plans, DevicePin, EmergencyShutdownTrigger, GpuOcSpec,
-    GpuSafetyPolicy, GpuSensorSampler, GpuTelemetrySnapshot, InProcessOcBackend, InProcessOcConfig,
-    OcApplyStatus, OcBackend, OcController, OcProfileSpec, PresetCatalog, PresetTargetDevice,
-    ResolvedGpuOcPlan, RigSensorSnapshot, SafetyLoop, SafetyTickOutcome, SamplerConfig,
-    TunedProfileToml, DEFAULT_FAN_MAX_PCT, DEFAULT_FAN_MIN_PCT, SAMPLER_POLL_INTERVAL,
+    format_dry_run_table, resolve_oc_plans, DevicePin, EmergencyShutdownTrigger, FanCommand,
+    FanCommandReason, GpuOcSpec, GpuSafetyPolicy, GpuSensorSampler, GpuTelemetrySnapshot,
+    InProcessOcBackend, InProcessOcConfig, OcApplyStatus, OcBackend, OcController, OcProfileSpec,
+    PresetCatalog, PresetTargetDevice, ResolvedGpuOcPlan, RigSensorSnapshot, SafetyLoop,
+    SafetyTickOutcome, SamplerConfig, TunedProfileToml, DEFAULT_FAN_MAX_PCT, DEFAULT_FAN_MIN_PCT,
+    FAN_DEADBAND_C, FAN_SLEW_STEP_PCT, SAMPLER_POLL_INTERVAL,
 };
 #[cfg(any(unix, windows))]
 use tominer_hwmon::OcHelperClient;
@@ -134,9 +137,14 @@ pub fn resolve_gpu_oc_plans(
     Ok((plans, spec_map))
 }
 
+fn is_cli_sourced(cfg: &ResolvedConfig, field: &str) -> bool {
+    cfg.provenance.get(field) == Some(ConfigSource::Cli)
+}
+
 /// Builds `GpuSafetyPolicy` entries for each active GPU, merging global CLI/TOML settings,
 /// per-GPU `[[gpu]]` TOML overrides, resolved `presets.toml`/Tier-2 OC fan settings,
-/// `config.overlay.json` fan settings, and queried hardware fan counts.
+/// `config.overlay.json` fan settings, and queried hardware fan counts while preserving
+/// strict `CLI > overlay > config.toml > TOMINER_* > defaults` precedence.
 pub fn build_safety_policies(
     cfg: &ResolvedConfig,
     gpus: &[GpuRuntimeSnapshot],
@@ -181,27 +189,55 @@ pub fn build_safety_policies(
                 .cloned()
                 .unwrap_or_else(GpuSchedule::always_active);
 
+            let fan_pct_cli = fan_pct.is_some() && is_cli_sourced(cfg, "gpu_fan");
+            let fan_target_cli = fan_target_c.is_some() && is_cli_sourced(cfg, "gpu_fan_target");
+            let fan_mode_cli = fan_pct_cli || fan_target_cli;
+            let fan_min_cli =
+                cfg.gpu_fan_min.get_for_index(idx).is_some() && is_cli_sourced(cfg, "gpu_fan_min");
+            let fan_max_cli =
+                cfg.gpu_fan_max.get_for_index(idx).is_some() && is_cli_sourced(cfg, "gpu_fan_max");
+            let temp_stop_cli = temp_stop_c.is_some() && is_cli_sourced(cfg, "gpu_temp_stop");
+            let temp_start_cli = temp_start_c.is_some() && is_cli_sourced(cfg, "gpu_temp_start");
+            let schedule_cli =
+                cfg.schedule.get_for_index(idx).is_some() && is_cli_sourced(cfg, "schedule");
+
             if let Some(ov) = gpu_ov {
-                if let Some(v) = ov.fan_pct {
-                    fan_pct = Some(v);
+                if !fan_mode_cli {
+                    if let Some(v) = ov.fan_pct {
+                        fan_pct = Some(v);
+                        fan_target_c = None;
+                    }
+                    if let Some(v) = ov.fan_target_c {
+                        fan_target_c = Some(v);
+                        if ov.fan_pct.is_none() {
+                            fan_pct = None;
+                        }
+                    }
                 }
-                if let Some(v) = ov.fan_target_c {
-                    fan_target_c = Some(v);
+                if !fan_min_cli {
+                    if let Some(v) = ov.fan_min_pct {
+                        fan_min_pct = v;
+                    }
                 }
-                if let Some(v) = ov.fan_min_pct {
-                    fan_min_pct = v;
+                if !fan_max_cli {
+                    if let Some(v) = ov.fan_max_pct {
+                        fan_max_pct = v;
+                    }
                 }
-                if let Some(v) = ov.fan_max_pct {
-                    fan_max_pct = v;
+                if !temp_stop_cli {
+                    if let Some(v) = ov.temp_stop_c {
+                        temp_stop_c = Some(v);
+                    }
                 }
-                if let Some(v) = ov.temp_stop_c {
-                    temp_stop_c = Some(v);
+                if !temp_start_cli {
+                    if let Some(v) = ov.temp_start_c {
+                        temp_start_c = Some(v);
+                    }
                 }
-                if let Some(v) = ov.temp_start_c {
-                    temp_start_c = Some(v);
-                }
-                if let Some(ref s) = ov.schedule {
-                    schedule = s.clone();
+                if !schedule_cli {
+                    if let Some(ref s) = ov.schedule {
+                        schedule = s.clone();
+                    }
                 }
             }
 
@@ -217,7 +253,8 @@ pub fn build_safety_policies(
                 }
             }
 
-            // Apply runtime API overlay fan settings (`Fixed` or `Auto { target_c, min_pct, max_pct }`).
+            // Apply runtime API overlay fan settings (`Fixed` or `Auto { target_c, min_pct, max_pct }`)
+            // unless overridden by higher-precedence CLI flags.
             if let Some(ov_fan) = cfg
                 .active_overlay_oc
                 .as_ref()
@@ -226,23 +263,31 @@ pub fn build_safety_policies(
             {
                 match ov_fan {
                     OverlayFanSetting::Fixed(pct) => {
-                        fan_pct = Some(*pct);
-                        fan_target_c = None;
+                        if !fan_mode_cli {
+                            fan_pct = Some(*pct);
+                            fan_target_c = None;
+                        }
                     }
                     OverlayFanSetting::Auto {
                         target_c,
                         min_pct,
                         max_pct,
                     } => {
-                        fan_pct = None;
-                        if let Some(tc) = target_c {
-                            fan_target_c = Some(*tc);
+                        if !fan_mode_cli {
+                            fan_pct = None;
+                            if let Some(tc) = target_c {
+                                fan_target_c = Some(*tc);
+                            }
                         }
-                        if let Some(lo) = min_pct {
-                            fan_min_pct = *lo;
+                        if !fan_min_cli {
+                            if let Some(lo) = min_pct {
+                                fan_min_pct = *lo;
+                            }
                         }
-                        if let Some(hi) = max_pct {
-                            fan_max_pct = *hi;
+                        if !fan_max_cli {
+                            if let Some(hi) = max_pct {
+                                fan_max_pct = *hi;
+                            }
                         }
                     }
                 }
@@ -276,21 +321,190 @@ pub fn build_safety_policies(
         .collect()
 }
 
-/// Constructs and validates the `10 s` [`SafetyLoop`].
+/// Live runtime fan override propagated from `/control/oc` mutations and resets into
+/// [`ManagedSafetyLoop`] so closed-loop auto-fan takes immediate effect and fixed-fan duties
+/// are never overwritten by the next `10 s` safety tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveFanOverride {
+    Fixed {
+        duty_pct: u8,
+        applied: bool,
+    },
+    Auto {
+        target_c: u8,
+        min_pct: u8,
+        max_pct: u8,
+        current_duty: Option<u8>,
+        miner_owns_manual_fan: bool,
+        warned_degraded: bool,
+    },
+    ResetToHardwareAuto,
+}
+
+/// Wrapper around [`SafetyLoop`] synchronizing live `/control/oc` fixed/auto fan mutations and
+/// resets without blocking hardware I/O.
+pub struct ManagedSafetyLoop {
+    inner: SafetyLoop,
+    base_policies: BTreeMap<PciBusId, GpuSafetyPolicy>,
+    fan_overrides: Arc<Mutex<BTreeMap<PciBusId, LiveFanOverride>>>,
+}
+
+impl ManagedSafetyLoop {
+    pub fn new(
+        inner: SafetyLoop,
+        policies: Vec<GpuSafetyPolicy>,
+    ) -> Self {
+        let base_policies = policies
+            .into_iter()
+            .map(|p| (p.pci_bus_id.clone(), p))
+            .collect();
+        Self {
+            inner,
+            base_policies,
+            fan_overrides: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub fn fan_overrides_handle(&self) -> Arc<Mutex<BTreeMap<PciBusId, LiveFanOverride>>> {
+        Arc::clone(&self.fan_overrides)
+    }
+
+    pub fn base_fan_defaults(&self) -> BTreeMap<PciBusId, (Option<u8>, u8, u8)> {
+        self.base_policies
+            .iter()
+            .map(|(pci, p)| (pci.clone(), (p.fan_target_c, p.fan_min_pct, p.fan_max_pct)))
+            .collect()
+    }
+
+    pub fn set_gpu_retired(&mut self, pci: &PciBusId, retired: bool) {
+        self.inner.set_gpu_retired(pci, retired);
+        if let Some(p) = self.base_policies.get_mut(pci) {
+            p.retired = retired;
+        }
+    }
+
+    /// Evaluates one `10 s` safety, schedule, thermal, and fan tick, reconciling any live
+    /// `/control/oc` fan overrides against the underlying [`SafetyLoop`].
+    pub fn tick(
+        &mut self,
+        now_unix_secs: i64,
+        snapshot: &RigSensorSnapshot,
+    ) -> SafetyTickOutcome {
+        let mut outcome = self.inner.tick(now_unix_secs, snapshot);
+
+        let Ok(mut overrides) = self.fan_overrides.lock() else {
+            return outcome;
+        };
+        if overrides.is_empty() {
+            return outcome;
+        }
+
+        // Suppress stale startup fan commands for any GPU governed by a live `/control/oc` override.
+        outcome
+            .fan_commands
+            .retain(|cmd| !overrides.contains_key(&cmd.pci_bus_id));
+
+        for (pci, ov) in overrides.iter_mut() {
+            let Some(base) = self.base_policies.get(pci) else {
+                continue;
+            };
+            if base.retired || base.num_fans == 0 {
+                continue;
+            }
+            match ov {
+                LiveFanOverride::Fixed { duty_pct, applied } => {
+                    if !*applied {
+                        *applied = true;
+                        outcome.fan_commands.push(FanCommand {
+                            gpu_id: base.gpu_id,
+                            pci_bus_id: pci.clone(),
+                            duty_pct: (*duty_pct).min(100),
+                            reason: FanCommandReason::StaticPin,
+                        });
+                    }
+                }
+                LiveFanOverride::Auto {
+                    target_c,
+                    min_pct,
+                    max_pct,
+                    current_duty,
+                    miner_owns_manual_fan,
+                    warned_degraded,
+                } => {
+                    let gpu_snap = snapshot.get_by_pci(pci.as_str());
+                    let temp_c = gpu_snap.and_then(|g| g.temperature_c);
+                    let lo = (*min_pct).min(100);
+                    let hi = (*max_pct).min(100).max(lo);
+
+                    if let Some(t) = temp_c {
+                        *warned_degraded = false;
+                        let cur = current_duty.unwrap_or_else(|| {
+                            gpu_snap
+                                .and_then(|g| g.fan_pct)
+                                .unwrap_or(lo.max(50))
+                                .clamp(lo, hi)
+                        });
+                        let target_f = f32::from(*target_c);
+                        let next = if t > target_f + FAN_DEADBAND_C {
+                            cur.saturating_add(FAN_SLEW_STEP_PCT).min(hi)
+                        } else if t < target_f - FAN_DEADBAND_C {
+                            cur.saturating_sub(FAN_SLEW_STEP_PCT).max(lo)
+                        } else {
+                            cur
+                        };
+                        if *current_duty != Some(next) || !*miner_owns_manual_fan {
+                            *current_duty = Some(next);
+                            *miner_owns_manual_fan = true;
+                            outcome.fan_commands.push(FanCommand {
+                                gpu_id: base.gpu_id,
+                                pci_bus_id: pci.clone(),
+                                duty_pct: next,
+                                reason: FanCommandReason::ClosedLoopStep,
+                            });
+                        }
+                    } else if *miner_owns_manual_fan {
+                        if !*warned_degraded {
+                            tracing::warn!(
+                                "GPU {}: live auto-fan degraded (temp unavailable) — holding safe duty {}%",
+                                base.gpu_id,
+                                hi
+                            );
+                            *warned_degraded = true;
+                        }
+                        if *current_duty != Some(hi) {
+                            *current_duty = Some(hi);
+                            outcome.fan_commands.push(FanCommand {
+                                gpu_id: base.gpu_id,
+                                pci_bus_id: pci.clone(),
+                                duty_pct: hi,
+                                reason: FanCommandReason::SensorLossSafeHold,
+                            });
+                        }
+                    }
+                }
+                LiveFanOverride::ResetToHardwareAuto => {}
+            }
+        }
+
+        outcome
+    }
+}
+
+/// Constructs and validates the `10 s` [`ManagedSafetyLoop`].
 pub fn init_safety_loop(
     cfg: &ResolvedConfig,
     gpus: &[GpuRuntimeSnapshot],
     specs: &BTreeMap<PciBusId, GpuOcSpec>,
     pause_table: Arc<RigPauseTable>,
     initial_sensors: Option<&RigSensorSnapshot>,
-) -> Result<SafetyLoop, String> {
+) -> Result<ManagedSafetyLoop, String> {
     let policies = build_safety_policies(cfg, gpus, specs);
-    let mut safety = SafetyLoop::new(pause_table, policies)
+    let mut safety = SafetyLoop::new(pause_table, policies.clone())
         .map_err(|e| format!("invalid thermal/fan/schedule policy: {e}"))?;
     safety
         .validate_startup(initial_sensors)
         .map_err(|e| format!("safety startup check failed: {e}"))?;
-    Ok(safety)
+    Ok(ManagedSafetyLoop::new(safety, policies))
 }
 
 /// Active OC controller + device pins for applying initial/delayed OC, fan commands, and rollback.
@@ -298,6 +512,8 @@ pub struct ActiveOcManager {
     controller: OcController,
     pins: BTreeMap<PciBusId, DevicePin>,
     specs: BTreeMap<PciBusId, GpuOcSpec>,
+    fan_overrides: Arc<Mutex<BTreeMap<PciBusId, LiveFanOverride>>>,
+    base_fan_defaults: BTreeMap<PciBusId, (Option<u8>, u8, u8)>,
     dry_run: bool,
     applied_any: bool,
 }
@@ -420,7 +636,8 @@ impl ActiveOcManager {
             }
             if let Some(pin) = pins.get(pci) {
                 match controller.apply_pinned(pin, &initial_spec) {
-                    Ok(_) => applied_any = true,
+                    Ok(res) if res.status == OcApplyStatus::Applied => applied_any = true,
+                    Ok(_) => {}
                     Err(err) => {
                         tracing::warn!(pci = %pci, error = %err, "failed to apply initial OC");
                     }
@@ -432,9 +649,18 @@ impl ActiveOcManager {
             controller,
             pins,
             specs,
+            fan_overrides: Arc::new(Mutex::new(BTreeMap::new())),
+            base_fan_defaults: BTreeMap::new(),
             dry_run: false,
             applied_any,
         }))
+    }
+
+    /// Attaches the live [`ManagedSafetyLoop`] fan-override store so `/control/oc` mutations and
+    /// resets propagate immediately into the `10 s` safety loop.
+    pub fn attach_safety_loop(&mut self, safety: &ManagedSafetyLoop) {
+        self.fan_overrides = safety.fan_overrides_handle();
+        self.base_fan_defaults = safety.base_fan_defaults();
     }
 
     /// Sends a keepalive heartbeat to the OC backend (required `<= 5 s` when connected to
@@ -458,6 +684,68 @@ impl ActiveOcManager {
         }
     }
 
+    /// Re-applies the configured per-GPU OC (and static fan duty, if any) after an isolated
+    /// worker respawns and reports `WorkerReady` following single-GPU fault/freeze recovery.
+    pub fn reapply_device(&mut self, pci: &PciBusId, include_core: bool) {
+        if self.dry_run {
+            return;
+        }
+        let Some(pin) = self.pins.get(pci).cloned() else {
+            return;
+        };
+        let Some(spec) = self.specs.get(pci).cloned() else {
+            return;
+        };
+        let eff_spec = if include_core || !spec.has_core_oc() {
+            spec.clone()
+        } else {
+            spec.without_core_oc()
+        };
+        if eff_spec.has_hardware_oc() {
+            match self.controller.apply_pinned(&pin, &eff_spec) {
+                Ok(res) if res.status == OcApplyStatus::Applied => {
+                    self.applied_any = true;
+                    tracing::info!(pci = %pci, include_core, "re-applied per-GPU OC after isolated respawn");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(pci = %pci, error = %err, "failed to re-apply per-GPU OC after respawn");
+                }
+            }
+        } else if let Some(duty_pct) = eff_spec.fan_pct.filter(|_| eff_spec.fan_target_c.is_none()) {
+            match self.controller.set_fan_duty_pinned(&pin, duty_pct) {
+                Ok(()) => {
+                    self.applied_any = true;
+                    tracing::info!(pci = %pci, duty_pct, "re-applied static fan duty after isolated respawn");
+                }
+                Err(err) => {
+                    tracing::warn!(pci = %pci, error = %err, "failed to re-apply static fan duty after respawn");
+                }
+            }
+        }
+    }
+
+    /// Applies the delayed core OC patch for a single respawned GPU (`--gpu-core-delay`).
+    pub fn apply_delayed_core_device(&mut self, pci: &PciBusId) {
+        if self.dry_run {
+            return;
+        }
+        if let (Some(pin), Some(spec)) = (self.pins.get(pci), self.specs.get(pci)) {
+            let patch = spec.core_only_patch();
+            if patch.has_core_oc() {
+                match self.controller.apply_pinned(pin, &patch) {
+                    Ok(res) if res.status == OcApplyStatus::Applied => {
+                        self.applied_any = true;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(pci = %pci, error = %err, "failed to apply delayed core OC after respawn");
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns the currently resolved per-GPU OC settings keyed by GPU index for seeding
     /// `GET /control/oc`.
     pub fn initial_overlay_oc_map(&self, gpus: &[GpuRuntimeSnapshot]) -> BTreeMap<u32, OverlayGpuOc> {
@@ -472,8 +760,9 @@ impl ActiveOcManager {
         out
     }
 
-    /// Live hardware handler for `POST /control/oc`: applies validated OC/fan patches directly
-    /// to pinned GPUs and returns `Err(ControlError::Internal)` if any hardware write fails.
+    /// Live hardware handler for `POST`/`PUT`/`PATCH /control/oc`: applies validated OC/fan patches
+    /// directly to pinned GPUs, updates [`ManagedSafetyLoop`] fan overrides atomically, and rolls
+    /// back GPUs `0..k` if GPU `k` errors so hardware never drifts from overlay state.
     pub fn apply_api_oc(
         &mut self,
         entries: &[(u32, PciBusId, OverlayGpuOc)],
@@ -484,12 +773,31 @@ impl ActiveOcManager {
                 skipped: entries.iter().map(|(id, _, _)| *id).collect(),
             });
         }
-        let mut applied = Vec::new();
-        let mut skipped = Vec::new();
+
+        // Validate every entry upfront before mutating any GPU hardware.
+        let mut validated = Vec::with_capacity(entries.len());
         for (gpu_id, pci, ov) in entries {
             let spec = overlay_to_gpu_oc_spec(ov)?;
-            let pin = self.pins.get(pci).cloned().unwrap_or_else(|| {
-                let hw = GpuSensorSampler::query_hardware_info_once(pci);
+            validated.push((*gpu_id, pci.clone(), ov.clone(), spec));
+        }
+
+        struct AppliedJournalEntry {
+            pci: PciBusId,
+            pin: DevicePin,
+            prev_spec: Option<GpuOcSpec>,
+            prev_fan_override: Option<LiveFanOverride>,
+            had_baseline_before: bool,
+            mutated_hw: bool,
+        }
+
+        let prev_applied_any = self.applied_any;
+        let mut journal: Vec<AppliedJournalEntry> = Vec::with_capacity(validated.len());
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+
+        for (gpu_id, pci, ov, spec) in validated {
+            let pin = self.pins.get(&pci).cloned().unwrap_or_else(|| {
+                let hw = GpuSensorSampler::query_hardware_info_once(&pci);
                 DevicePin {
                     pci_bus_id: pci.clone(),
                     uuid: hw.uuid,
@@ -497,43 +805,102 @@ impl ActiveOcManager {
             });
             self.pins.entry(pci.clone()).or_insert_with(|| pin.clone());
 
-            if spec.has_hardware_oc() {
-                let res = self
-                    .controller
+            let prev_spec = self.specs.get(&pci).cloned();
+            let prev_fan_override = self
+                .fan_overrides
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&pci).cloned());
+            let had_baseline_before = self.controller.baseline(&pci).is_some();
+
+            let step_res: Result<(bool, bool), ControlError> = if spec.has_hardware_oc() {
+                self.controller
                     .apply_pinned(&pin, &spec)
-                    .map_err(|e| ControlError::Internal(format!("GPU {gpu_id} ({pci}): {e}")))?;
-                match res.status {
-                    OcApplyStatus::Applied => {
-                        self.applied_any = true;
-                        self.specs.insert(pci.clone(), spec);
-                        applied.push(*gpu_id);
-                    }
-                    OcApplyStatus::SkippedUnprivileged | OcApplyStatus::SkippedUnsupported => {
-                        skipped.push(*gpu_id);
-                    }
-                    OcApplyStatus::NoOp => {
-                        self.specs.insert(pci.clone(), spec);
-                        applied.push(*gpu_id);
-                    }
-                }
+                    .map_err(|e| ControlError::Internal(format!("GPU {gpu_id} ({pci}): {e}")))
+                    .map(|res| match res.status {
+                        OcApplyStatus::Applied => (true, true),
+                        OcApplyStatus::NoOp => (true, false),
+                        OcApplyStatus::SkippedUnprivileged | OcApplyStatus::SkippedUnsupported => {
+                            (false, false)
+                        }
+                    })
             } else if let Some(duty_pct) = spec.fan_pct {
                 self.controller
                     .set_fan_duty_pinned(&pin, duty_pct)
-                    .map_err(|e| ControlError::Internal(format!("GPU {gpu_id} ({pci}) fan: {e}")))?;
-                self.applied_any = true;
-                self.specs.insert(pci.clone(), spec);
-                applied.push(*gpu_id);
+                    .map_err(|e| ControlError::Internal(format!("GPU {gpu_id} ({pci}) fan: {e}")))
+                    .map(|()| (true, true))
             } else {
-                // Only fan auto target or empty patch; update tracked spec cleanly.
-                self.specs.insert(pci.clone(), spec);
-                applied.push(*gpu_id);
+                Ok((true, false))
+            };
+
+            match step_res {
+                Ok((is_applied, mutated_hw)) => {
+                    if mutated_hw {
+                        self.applied_any = true;
+                    }
+                    if is_applied {
+                        self.specs.insert(pci.clone(), spec);
+                        self.update_live_fan_override(&pci, ov.fan.as_ref(), mutated_hw);
+                        applied.push(gpu_id);
+                    } else {
+                        skipped.push(gpu_id);
+                    }
+                    journal.push(AppliedJournalEntry {
+                        pci,
+                        pin,
+                        prev_spec,
+                        prev_fan_override,
+                        had_baseline_before,
+                        mutated_hw,
+                    });
+                }
+                Err(err) => {
+                    // Roll back GPUs `0..k` in reverse order so multi-GPU failure never leaves
+                    // hardware partially mutated out of sync with `oc_overrides`/`config.overlay.json`.
+                    for entry in journal.into_iter().rev() {
+                        if entry.mutated_hw {
+                            let restored_prev = if entry.had_baseline_before {
+                                match entry.prev_spec.as_ref() {
+                                    Some(old) if old.has_hardware_oc() => {
+                                        self.controller.apply_pinned(&entry.pin, old).is_ok()
+                                    }
+                                    Some(old) if old.fan_pct.is_some() => self
+                                        .controller
+                                        .set_fan_duty_pinned(&entry.pin, old.fan_pct.unwrap())
+                                        .is_ok(),
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            };
+                            if !restored_prev {
+                                let _ = self.controller.rollback_device(&entry.pci);
+                            }
+                        }
+                        if let Some(old_spec) = entry.prev_spec {
+                            self.specs.insert(entry.pci.clone(), old_spec);
+                        } else {
+                            self.specs.remove(&entry.pci);
+                        }
+                        if let Ok(mut guard) = self.fan_overrides.lock() {
+                            if let Some(old_ov) = entry.prev_fan_override {
+                                guard.insert(entry.pci, old_ov);
+                            } else {
+                                guard.remove(&entry.pci);
+                            }
+                        }
+                    }
+                    self.applied_any = prev_applied_any;
+                    return Err(err);
+                }
             }
         }
         Ok(OcApplyResponse { applied, skipped })
     }
 
-    /// Live hardware handler for `POST /control/oc/reset`: rolls back the requested GPUs to
-    /// their captured pre-mining baselines.
+    /// Live hardware handler for `DELETE /control/oc`: rolls back the requested GPUs to their
+    /// captured pre-mining baselines, suppresses stale safety-loop fan overrides, and restores
+    /// GPUs `0..k` best-effort if GPU `k` errors during multi-GPU reset.
     pub fn reset_api_oc(
         &mut self,
         entries: &[(u32, PciBusId)],
@@ -544,14 +911,49 @@ impl ActiveOcManager {
                 skipped: entries.iter().map(|(id, _)| *id).collect(),
             });
         }
+        let mut journal: Vec<(PciBusId, Option<GpuOcSpec>, Option<LiveFanOverride>)> =
+            Vec::with_capacity(entries.len());
         let mut applied = Vec::new();
         for (gpu_id, pci) in entries {
-            self.controller
-                .rollback_device_by_str(pci.as_str())
-                .map_err(|e| {
-                    ControlError::Internal(format!("GPU {gpu_id} ({pci}) rollback failed: {e}"))
-                })?;
+            let prev_spec = self.specs.get(pci).cloned();
+            let prev_fan_override = self
+                .fan_overrides
+                .lock()
+                .ok()
+                .and_then(|g| g.get(pci).cloned());
+
+            if let Err(e) = self.controller.rollback_device_by_str(pci.as_str()) {
+                // Best-effort restore GPUs `0..k` that were already reset in this call.
+                for (prev_pci, old_spec, old_ov) in journal.into_iter().rev() {
+                    if let (Some(pin), Some(spec)) =
+                        (self.pins.get(&prev_pci), old_spec.as_ref())
+                    {
+                        if spec.has_hardware_oc() {
+                            let _ = self.controller.apply_pinned(pin, spec);
+                        } else if let Some(duty) = spec.fan_pct {
+                            let _ = self.controller.set_fan_duty_pinned(pin, duty);
+                        }
+                    }
+                    if let Some(spec) = old_spec {
+                        self.specs.insert(prev_pci.clone(), spec);
+                    }
+                    if let Ok(mut guard) = self.fan_overrides.lock() {
+                        if let Some(ov) = old_ov {
+                            guard.insert(prev_pci, ov);
+                        } else {
+                            guard.remove(&prev_pci);
+                        }
+                    }
+                }
+                return Err(ControlError::Internal(format!(
+                    "GPU {gpu_id} ({pci}) rollback failed: {e}"
+                )));
+            }
             self.specs.remove(pci);
+            if let Ok(mut guard) = self.fan_overrides.lock() {
+                guard.insert(pci.clone(), LiveFanOverride::ResetToHardwareAuto);
+            }
+            journal.push((pci.clone(), prev_spec, prev_fan_override));
             applied.push(*gpu_id);
         }
         Ok(OcApplyResponse {
@@ -560,50 +962,124 @@ impl ActiveOcManager {
         })
     }
 
-    /// Applies fan commands and delayed core OC emitted by [`SafetyLoop::tick`].
-    pub fn apply_tick_outcome(
-        &mut self,
-        outcome: &SafetyTickOutcome,
-        pool_handle: &PoolManagerHandle,
-    ) -> Option<EmergencyShutdownTrigger> {
-        if let Some(off) = outcome.schedule_pool_transition {
-            pool_handle.set_all_gpus_scheduled_off(off);
-        }
+    fn update_live_fan_override(
+        &self,
+        pci: &PciBusId,
+        fan: Option<&OverlayFanSetting>,
+        fixed_already_applied_on_hw: bool,
+    ) {
+        let Ok(mut guard) = self.fan_overrides.lock() else {
+            return;
+        };
+        match fan {
+            Some(OverlayFanSetting::Fixed(pct)) => {
+                guard.insert(
+                    pci.clone(),
+                    LiveFanOverride::Fixed {
+                        duty_pct: (*pct).min(100),
+                        applied: fixed_already_applied_on_hw,
+                    },
+                );
+            }
+            Some(OverlayFanSetting::Auto {
+                target_c,
+                min_pct,
+                max_pct,
+            }) => {
+                let (def_target, def_min, def_max) = self
+                    .base_fan_defaults
+                    .get(pci)
+                    .copied()
+                    .unwrap_or((None, DEFAULT_FAN_MIN_PCT, DEFAULT_FAN_MAX_PCT));
+                let eff_target = target_c.or(def_target).unwrap_or(65);
+                let eff_min = min_pct.unwrap_or(def_min);
+                let eff_max = max_pct.unwrap_or(def_max);
 
-        if !self.dry_run {
-            for cmd in &outcome.fan_commands {
-                if let Some(pin) = self.pins.get(&cmd.pci_bus_id) {
-                    if let Err(err) = self.controller.set_fan_duty_pinned(pin, cmd.duty_pct) {
-                        tracing::warn!(
-                            pci = %cmd.pci_bus_id,
-                            duty = cmd.duty_pct,
-                            error = %err,
-                            "failed to set fan duty"
-                        );
-                    } else {
-                        self.applied_any = true;
+                // Preserve slew state if the active closed-loop targets are unchanged.
+                let keep_slew = match guard.get(pci) {
+                    Some(LiveFanOverride::Auto {
+                        target_c: old_t,
+                        min_pct: old_lo,
+                        max_pct: old_hi,
+                        current_duty,
+                        miner_owns_manual_fan,
+                        warned_degraded,
+                    }) if *old_t == eff_target && *old_lo == eff_min && *old_hi == eff_max => {
+                        Some((*current_duty, *miner_owns_manual_fan, *warned_degraded))
                     }
+                    _ => None,
+                };
+                let (current_duty, miner_owns_manual_fan, warned_degraded) =
+                    keep_slew.unwrap_or((None, false, false));
+
+                guard.insert(
+                    pci.clone(),
+                    LiveFanOverride::Auto {
+                        target_c: eff_target,
+                        min_pct: eff_min,
+                        max_pct: eff_max,
+                        current_duty,
+                        miner_owns_manual_fan,
+                        warned_degraded,
+                    },
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// Applies ONLY the hardware fan commands and delayed core OC emitted by [`SafetyLoop::tick`],
+    /// suitable for running off the main Tokio loop on a background blocking thread.
+    pub fn apply_hw_tick_outcome(&mut self, outcome: &SafetyTickOutcome) {
+        if self.dry_run {
+            return;
+        }
+        for cmd in &outcome.fan_commands {
+            if let Some(pin) = self.pins.get(&cmd.pci_bus_id) {
+                if let Err(err) = self.controller.set_fan_duty_pinned(pin, cmd.duty_pct) {
+                    tracing::warn!(
+                        pci = %cmd.pci_bus_id,
+                        duty = cmd.duty_pct,
+                        error = %err,
+                        "failed to set fan duty"
+                    );
+                } else {
+                    self.applied_any = true;
                 }
             }
+        }
 
-            for (_gpu_id, pci) in &outcome.delayed_core_ready {
-                if let (Some(pin), Some(spec)) = (self.pins.get(pci), self.specs.get(pci)) {
-                    let patch = spec.core_only_patch();
-                    if patch.has_core_oc() {
-                        if let Err(err) = self.controller.apply_pinned(pin, &patch) {
+        for (_gpu_id, pci) in &outcome.delayed_core_ready {
+            if let (Some(pin), Some(spec)) = (self.pins.get(pci), self.specs.get(pci)) {
+                let patch = spec.core_only_patch();
+                if patch.has_core_oc() {
+                    match self.controller.apply_pinned(pin, &patch) {
+                        Ok(res) if res.status == OcApplyStatus::Applied => {
+                            self.applied_any = true;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
                             tracing::warn!(
                                 pci = %pci,
                                 error = %err,
                                 "failed to apply delayed core OC"
                             );
-                        } else {
-                            self.applied_any = true;
                         }
                     }
                 }
             }
         }
+    }
 
+    /// Applies fan commands and delayed core OC emitted by [`SafetyLoop::tick`].
+    #[allow(dead_code)]
+    pub fn apply_tick_outcome(
+        &mut self,
+        outcome: &SafetyTickOutcome,
+        pool_handle: &PoolManagerHandle,
+    ) -> Option<EmergencyShutdownTrigger> {
+        apply_schedule_pool_state(outcome, pool_handle);
+        self.apply_hw_tick_outcome(outcome);
         outcome.emergency_shutdown.clone()
     }
 
@@ -639,6 +1115,220 @@ impl ActiveOcManager {
 impl Drop for ActiveOcManager {
     fn drop(&mut self) {
         self.rollback_all();
+    }
+}
+
+enum OcBackgroundOp {
+    Heartbeat,
+    ApplySafetyOutcome(SafetyTickOutcome),
+    RollbackDevice {
+        pci: String,
+        done: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    ReapplyDevice {
+        pci: PciBusId,
+        include_core: bool,
+    },
+    ApplyDelayedCore {
+        pci: PciBusId,
+    },
+    RollbackAll {
+        done: tokio::sync::oneshot::Sender<()>,
+    },
+    RollbackForExit {
+        exit_code: i32,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+/// Dedicated FIFO background thread executing synchronous hardware / `tominer-oc-helper` IPC
+/// operations (`heartbeat`, `SafetyLoop` fan/core actuation, per-GPU rollback/re-apply, and exit
+/// rollback) without ever blocking Tokio async worker threads.
+pub struct OcBackgroundRunner {
+    tx: Option<std_mpsc::Sender<OcBackgroundOp>>,
+    heartbeat_pending: Arc<AtomicBool>,
+}
+
+impl OcBackgroundRunner {
+    /// Spawns a background FIFO OC runner bound to `oc_manager` (returns a no-op runner if
+    /// `oc_manager` contains `None`).
+    pub fn spawn(oc_manager: Arc<Mutex<Option<ActiveOcManager>>>) -> Self {
+        let active = oc_manager.lock().ok().is_some_and(|g| g.is_some());
+        let heartbeat_pending = Arc::new(AtomicBool::new(false));
+        if !active {
+            return Self {
+                tx: None,
+                heartbeat_pending,
+            };
+        }
+
+        let (tx, rx) = std_mpsc::channel::<OcBackgroundOp>();
+        let hb_flag = Arc::clone(&heartbeat_pending);
+        if std::thread::Builder::new()
+            .name("tominer-oc-worker".to_string())
+            .spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    match op {
+                        OcBackgroundOp::Heartbeat => {
+                            hb_flag.store(false, Ordering::Release);
+                            if let Ok(guard) = oc_manager.lock() {
+                                if let Some(ref oc) = *guard {
+                                    oc.heartbeat();
+                                }
+                            }
+                        }
+                        OcBackgroundOp::ApplySafetyOutcome(outcome) => {
+                            if let Ok(mut guard) = oc_manager.lock() {
+                                if let Some(ref mut oc) = *guard {
+                                    oc.apply_hw_tick_outcome(&outcome);
+                                }
+                            }
+                        }
+                        OcBackgroundOp::RollbackDevice { pci, done } => {
+                            if let Ok(mut guard) = oc_manager.lock() {
+                                if let Some(ref mut oc) = *guard {
+                                    oc.rollback_device(&pci);
+                                }
+                            }
+                            if let Some(tx_done) = done {
+                                let _ = tx_done.send(());
+                            }
+                        }
+                        OcBackgroundOp::ReapplyDevice { pci, include_core } => {
+                            if let Ok(mut guard) = oc_manager.lock() {
+                                if let Some(ref mut oc) = *guard {
+                                    oc.reapply_device(&pci, include_core);
+                                }
+                            }
+                        }
+                        OcBackgroundOp::ApplyDelayedCore { pci } => {
+                            if let Ok(mut guard) = oc_manager.lock() {
+                                if let Some(ref mut oc) = *guard {
+                                    oc.apply_delayed_core_device(&pci);
+                                }
+                            }
+                        }
+                        OcBackgroundOp::RollbackAll { done } => {
+                            if let Ok(mut guard) = oc_manager.lock() {
+                                if let Some(ref mut oc) = *guard {
+                                    oc.rollback_all();
+                                }
+                            }
+                            let _ = done.send(());
+                        }
+                        OcBackgroundOp::RollbackForExit { exit_code, done } => {
+                            if let Ok(mut guard) = oc_manager.lock() {
+                                if let Some(ref mut oc) = *guard {
+                                    oc.rollback_for_exit(exit_code);
+                                }
+                            }
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .is_ok()
+        {
+            Self {
+                tx: Some(tx),
+                heartbeat_pending,
+            }
+        } else {
+            Self {
+                tx: None,
+                heartbeat_pending,
+            }
+        }
+    }
+
+    /// Non-blocking heartbeat dispatch (deduplicated so slow IPC never queues unbounded heartbeats).
+    pub fn trigger_heartbeat(&self) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        if !self.heartbeat_pending.swap(true, Ordering::AcqRel)
+            && tx.send(OcBackgroundOp::Heartbeat).is_err()
+        {
+            self.heartbeat_pending.store(false, Ordering::Release);
+        }
+    }
+
+    /// Non-blocking dispatch of hardware fan & delayed-core OC mutations from `SafetyLoop::tick`.
+    pub fn enqueue_safety_outcome(&self, outcome: SafetyTickOutcome) {
+        if outcome.fan_commands.is_empty() && outcome.delayed_core_ready.is_empty() {
+            return;
+        }
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(OcBackgroundOp::ApplySafetyOutcome(outcome));
+        }
+    }
+
+    /// Non-blocking single-GPU rollback returning a completion receiver so external watchdog/reboot
+    /// hooks can run strictly AFTER hardware rollback completes without stalling the broker loop.
+    #[allow(dead_code)]
+    pub fn enqueue_rollback_device(&self, pci: String) -> tokio::sync::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if let Some(ref tx) = self.tx {
+            if tx
+                .send(OcBackgroundOp::RollbackDevice {
+                    pci,
+                    done: Some(done_tx),
+                })
+                .is_err()
+            {
+                let (fallback_tx, fallback_rx) = tokio::sync::oneshot::channel();
+                let _ = fallback_tx.send(());
+                return fallback_rx;
+            }
+        } else {
+            let _ = done_tx.send(());
+        }
+        done_rx
+    }
+
+    /// Non-blocking per-GPU OC re-apply after an isolated worker respawns and reports ready.
+    #[allow(dead_code)]
+    pub fn enqueue_reapply_device(&self, pci: PciBusId, include_core: bool) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(OcBackgroundOp::ReapplyDevice { pci, include_core });
+        }
+    }
+
+    /// Non-blocking delayed core OC application for a single respawned GPU (`--gpu-core-delay`).
+    #[allow(dead_code)]
+    pub fn enqueue_delayed_core_device(&self, pci: PciBusId) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(OcBackgroundOp::ApplyDelayedCore { pci });
+        }
+    }
+
+    /// Executes `rollback_all()` off the Tokio worker thread and awaits completion up to `timeout`.
+    pub async fn rollback_all_async(&self, timeout: Duration) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if tx.send(OcBackgroundOp::RollbackAll { done: done_tx }).is_ok() {
+            let _ = tokio::time::timeout(timeout, done_rx).await;
+        }
+    }
+
+    /// Executes `rollback_for_exit(exit_code)` off the Tokio worker thread and awaits completion
+    /// up to `timeout`.
+    pub async fn rollback_for_exit_async(&self, exit_code: i32, timeout: Duration) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(OcBackgroundOp::RollbackForExit {
+                exit_code,
+                done: done_tx,
+            })
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(timeout, done_rx).await;
+        }
     }
 }
 
@@ -808,66 +1498,84 @@ fn build_manual_oc_spec(
             .and_then(|s| s.get_for_index(idx).copied()),
     };
 
+    let core_cli = spec.core_offset_mhz.is_some() && is_cli_sourced(cfg, "gpu_core");
+    let lcore_cli = spec.lcore_mhz.is_some() && is_cli_sourced(cfg, "gpu_lcore");
+    let mem_cli = spec.mem_offset_mhz.is_some() && is_cli_sourced(cfg, "gpu_mem");
+    let lmem_cli = spec.lmem_mhz.is_some() && is_cli_sourced(cfg, "gpu_lmem");
+    let vddc_cli = spec.vddc_offset_mv.is_some() && is_cli_sourced(cfg, "gpu_vddc_offset");
+    let power_cli = spec.power_limit.is_some() && is_cli_sourced(cfg, "gpu_power");
+    let fan_mode_cli = (spec.fan_pct.is_some() && is_cli_sourced(cfg, "gpu_fan"))
+        || (spec.fan_target_c.is_some() && is_cli_sourced(cfg, "gpu_fan_target"));
+
     if let Some(ov) = find_gpu_override(cfg, gpu_id, pci) {
-        if ov.core_offset_mhz.is_some() {
+        if !core_cli && ov.core_offset_mhz.is_some() {
             spec.core_offset_mhz = ov.core_offset_mhz;
         }
-        if ov.lcore_mhz.is_some() {
+        if !lcore_cli && ov.lcore_mhz.is_some() {
             spec.lcore_mhz = ov.lcore_mhz;
         }
-        if ov.mem_offset_mhz.is_some() {
+        if !mem_cli && ov.mem_offset_mhz.is_some() {
             spec.mem_offset_mhz = ov.mem_offset_mhz;
         }
-        if ov.lmem_mhz.is_some() {
+        if !lmem_cli && ov.lmem_mhz.is_some() {
             spec.lmem_mhz = ov.lmem_mhz;
         }
-        if ov.vddc_offset_mv.is_some() {
+        if !vddc_cli && ov.vddc_offset_mv.is_some() {
             spec.vddc_offset_mv = ov.vddc_offset_mv;
         }
-        if ov.power_limit.is_some() {
+        if !power_cli && ov.power_limit.is_some() {
             spec.power_limit = ov.power_limit;
         }
-        if ov.fan_pct.is_some() {
-            spec.fan_pct = ov.fan_pct;
-            spec.fan_target_c = None;
-        }
-        if ov.fan_target_c.is_some() {
-            spec.fan_target_c = ov.fan_target_c;
+        if !fan_mode_cli {
+            if ov.fan_pct.is_some() {
+                spec.fan_pct = ov.fan_pct;
+                spec.fan_target_c = None;
+            }
+            if ov.fan_target_c.is_some() {
+                spec.fan_target_c = ov.fan_target_c;
+                if ov.fan_pct.is_none() {
+                    spec.fan_pct = None;
+                }
+            }
         }
     }
 
     if let Some(ref overlay_map) = cfg.active_overlay_oc {
         if let Some(ov) = overlay_map.get(pci.as_str()) {
-            if ov.core.is_some() {
+            if !core_cli && ov.core.is_some() {
                 spec.core_offset_mhz = ov.core;
             }
-            if ov.lcore.is_some() {
+            if !lcore_cli && ov.lcore.is_some() {
                 spec.lcore_mhz = ov.lcore;
             }
-            if ov.mem.is_some() {
+            if !mem_cli && ov.mem.is_some() {
                 spec.mem_offset_mhz = ov.mem;
             }
-            if ov.lmem.is_some() {
+            if !lmem_cli && ov.lmem.is_some() {
                 spec.lmem_mhz = ov.lmem;
             }
-            if ov.vddc_offset.is_some() {
+            if !vddc_cli && ov.vddc_offset.is_some() {
                 spec.vddc_offset_mv = ov.vddc_offset;
             }
-            if let Some(ref p_str) = ov.power {
-                if let Ok(pl) = PowerLimit::parse(p_str) {
-                    spec.power_limit = Some(pl);
+            if !power_cli {
+                if let Some(ref p_str) = ov.power {
+                    if let Ok(pl) = PowerLimit::parse(p_str) {
+                        spec.power_limit = Some(pl);
+                    }
                 }
             }
-            if let Some(ref fan) = ov.fan {
-                match fan {
-                    OverlayFanSetting::Fixed(pct) => {
-                        spec.fan_pct = Some(*pct);
-                        spec.fan_target_c = None;
-                    }
-                    OverlayFanSetting::Auto { target_c, .. } => {
-                        spec.fan_pct = None;
-                        if target_c.is_some() {
-                            spec.fan_target_c = *target_c;
+            if !fan_mode_cli {
+                if let Some(ref fan) = ov.fan {
+                    match fan {
+                        OverlayFanSetting::Fixed(pct) => {
+                            spec.fan_pct = Some(*pct);
+                            spec.fan_target_c = None;
+                        }
+                        OverlayFanSetting::Auto { target_c, .. } => {
+                            spec.fan_pct = None;
+                            if target_c.is_some() {
+                                spec.fan_target_c = *target_c;
+                            }
                         }
                     }
                 }
@@ -1015,5 +1723,287 @@ mod tests {
                 assert!(t > 0.0 && t < 150.0, "unexpected temperature {t}");
             }
         }
+    }
+
+    #[test]
+    fn cli_provenance_prevents_toml_and_overlay_overwrite() {
+        let mut cfg = test_resolved_config(false, None);
+        let pci = PciBusId::parse("0000:01:00.0").unwrap();
+        cfg.gpu_lcore = Some(tominer_core::config::PerGpuSetting::Scalar(1800));
+        cfg.gpu_fan = Some(tominer_core::config::PerGpuSetting::Scalar(70));
+        cfg.provenance.set("gpu_lcore", ConfigSource::Cli);
+        cfg.provenance.set("gpu_fan", ConfigSource::Cli);
+
+        cfg.gpu_overrides.push(ResolvedGpuOverride {
+            id: Some(0),
+            pci_bus_id: Some(pci.clone()),
+            oc_profile: None,
+            core_offset_mhz: Some(100),
+            lcore_mhz: Some(2100),
+            mem_offset_mhz: None,
+            lmem_mhz: None,
+            power_limit: None,
+            vddc_offset_mv: None,
+            fan_pct: Some(50),
+            fan_target_c: Some(60),
+            fan_min_pct: None,
+            fan_max_pct: None,
+            temp_stop_c: None,
+            temp_start_c: None,
+            schedule: None,
+        });
+
+        let mut overlay_map = BTreeMap::new();
+        overlay_map.insert(
+            pci.as_str().to_string(),
+            OverlayGpuOc {
+                lcore: Some(2200),
+                fan: Some(OverlayFanSetting::Fixed(40)),
+                ..Default::default()
+            },
+        );
+        cfg.active_overlay_oc = Some(overlay_map);
+
+        let spec = build_manual_oc_spec(&cfg, 0, 0, &pci);
+        assert_eq!(spec.lcore_mhz, Some(1800), "CLI gpu_lcore must win over TOML & overlay");
+        assert_eq!(spec.fan_pct, Some(70), "CLI gpu_fan must win over TOML & overlay");
+        assert_eq!(spec.fan_target_c, None);
+        assert_eq!(spec.core_offset_mhz, Some(100), "non-CLI TOML field still applies");
+
+        let gpu = GpuRuntimeSnapshot {
+            id: 0,
+            name: "GPU 0".into(),
+            vendor: DeviceVendor::Nvidia,
+            arch: "sm_89".into(),
+            pci_bus_id: pci.clone(),
+            sensors: Default::default(),
+            hashrate: 0.0,
+            hashrate_per_watt: None,
+            accepted_shares: 0,
+            invalid_shares: 0,
+            compute_errors: 0,
+            status: GpuLifecycleState::Mining,
+            paused_by: Vec::new(),
+            error: None,
+            quarantined_vram_mib: 0,
+            active_lane: None,
+        };
+        let mut specs = BTreeMap::new();
+        specs.insert(pci, spec);
+        let policies = build_safety_policies(&cfg, &[gpu], &specs);
+        assert_eq!(policies[0].fan_pct, Some(70));
+        assert_eq!(policies[0].fan_target_c, None);
+    }
+
+    #[test]
+    fn api_oc_fan_overrides_sync_with_safety_loop_and_rollback_on_partial_error() {
+        use tominer_hwmon::{GpuBaselineSnapshot, OcApplyResult, OcError, TelemetryHealth};
+
+        struct FailOnSecondBackend {
+            fail_pci: PciBusId,
+            applied: Mutex<Vec<(PciBusId, GpuOcSpec)>>,
+            fans: Mutex<Vec<(PciBusId, u8)>>,
+            rolled_back: Mutex<Vec<PciBusId>>,
+        }
+
+        impl OcBackend for FailOnSecondBackend {
+            fn query_device_pin(&self, pci: &PciBusId) -> Result<DevicePin, OcError> {
+                Ok(DevicePin {
+                    pci_bus_id: pci.clone(),
+                    uuid: Some(format!("UUID-{pci}")),
+                })
+            }
+            fn capture_baseline(&self, pin: &DevicePin) -> Result<GpuBaselineSnapshot, OcError> {
+                Ok(GpuBaselineSnapshot {
+                    pin: pin.clone(),
+                    vendor: DeviceVendor::Amd,
+                    amd: None,
+                    nvml: None,
+                    adl2: None,
+                    nvapi: None,
+                })
+            }
+            fn apply_oc(
+                &self,
+                pin: &DevicePin,
+                _baseline: &GpuBaselineSnapshot,
+                spec: &GpuOcSpec,
+            ) -> Result<OcApplyResult, OcError> {
+                if pin.pci_bus_id == self.fail_pci {
+                    return Err(OcError::Io("injected GPU 1 failure".into()));
+                }
+                self.applied.lock().unwrap().push((pin.pci_bus_id.clone(), spec.clone()));
+                Ok(OcApplyResult {
+                    status: OcApplyStatus::Applied,
+                    ..Default::default()
+                })
+            }
+            fn set_fan_duty(&self, pin: &DevicePin, duty_pct: u8) -> Result<(), OcError> {
+                self.fans.lock().unwrap().push((pin.pci_bus_id.clone(), duty_pct));
+                Ok(())
+            }
+            fn rollback_device(&self, baseline: &GpuBaselineSnapshot) -> Result<(), OcError> {
+                self.rolled_back
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(baseline.pin.pci_bus_id.clone());
+                Ok(())
+            }
+        }
+
+        let pci0 = PciBusId::parse("0000:01:00.0").unwrap();
+        let pci1 = PciBusId::parse("0000:09:00.0").unwrap();
+        let backend = Arc::new(FailOnSecondBackend {
+            fail_pci: pci1.clone(),
+            applied: Mutex::new(Vec::new()),
+            fans: Mutex::new(Vec::new()),
+            rolled_back: Mutex::new(Vec::new()),
+        });
+
+        let pause_table = Arc::new(RigPauseTable::new([pci0.clone(), pci1.clone()]));
+        let policies = vec![
+            GpuSafetyPolicy {
+                gpu_id: 0,
+                pci_bus_id: pci0.clone(),
+                fan_pct: Some(50),
+                fan_target_c: Some(60),
+                fan_min_pct: 30,
+                fan_max_pct: 95,
+                ..Default::default()
+            },
+            GpuSafetyPolicy {
+                gpu_id: 1,
+                pci_bus_id: pci1.clone(),
+                ..Default::default()
+            },
+        ];
+        let inner = SafetyLoop::new(pause_table, policies.clone()).unwrap();
+        let mut safety = ManagedSafetyLoop::new(inner, policies);
+
+        let mut pins = BTreeMap::new();
+        pins.insert(
+            pci0.clone(),
+            DevicePin {
+                pci_bus_id: pci0.clone(),
+                uuid: Some(format!("UUID-{pci0}")),
+            },
+        );
+        pins.insert(
+            pci1.clone(),
+            DevicePin {
+                pci_bus_id: pci1.clone(),
+                uuid: Some(format!("UUID-{pci1}")),
+            },
+        );
+        let mut mgr = ActiveOcManager {
+            controller: OcController::new(backend.clone()),
+            pins,
+            specs: BTreeMap::new(),
+            fan_overrides: safety.fan_overrides_handle(),
+            base_fan_defaults: safety.base_fan_defaults(),
+            dry_run: false,
+            applied_any: false,
+        };
+
+        // 1. Partial multi-GPU failure: GPU 0 succeeds, GPU 1 fails -> GPU 0 must roll back!
+        let err = mgr.apply_api_oc(&[
+            (
+                0,
+                pci0.clone(),
+                OverlayGpuOc {
+                    lcore: Some(1900),
+                    ..Default::default()
+                },
+            ),
+            (
+                1,
+                pci1.clone(),
+                OverlayGpuOc {
+                    lcore: Some(1900),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert!(err.is_err());
+        let rolled_back = backend.rolled_back.lock().unwrap().clone();
+        // `OcController::apply_pinned` rolls back the failing GPU (`pci1`), and `apply_api_oc`
+        // rolls back previously mutated GPUs `0..k` (`pci0`) in reverse order.
+        assert_eq!(rolled_back, vec![pci1.clone(), pci0.clone()]);
+        assert!(!mgr.specs.contains_key(&pci0));
+
+        // 2. Live /control/oc Fixed fan -> SafetyLoop must NOT overwrite it on next tick.
+        mgr.apply_api_oc(&[(
+            0,
+            pci0.clone(),
+            OverlayGpuOc {
+                fan: Some(OverlayFanSetting::Fixed(77)),
+                ..Default::default()
+            },
+        )])
+        .unwrap();
+        let hot_snap = RigSensorSnapshot {
+            sampled_at_unix_ms: 1000,
+            sensors_disabled: false,
+            gpus: vec![GpuTelemetrySnapshot {
+                pci_bus_id: pci0.as_str().into(),
+                sampled_at_unix_ms: 1000,
+                health: TelemetryHealth::Ok,
+                temperature_c: Some(72.0),
+                hotspot_c: None,
+                fan_pct: Some(77),
+                fan_rpm: None,
+                power_w: Some(150.0),
+                power_default_w: None,
+                power_min_w: None,
+                power_max_w: None,
+                core_clock_mhz: None,
+                mem_clock_mhz: None,
+                utilization_pct: None,
+            }],
+        };
+        let out_fixed = safety.tick(100, &hot_snap);
+        assert!(
+            out_fixed.fan_commands.is_empty(),
+            "SafetyLoop must not overwrite live fixed fan: {:?}",
+            out_fixed.fan_commands
+        );
+
+        // 3. Live /control/oc Auto fan -> SafetyLoop drives closed-loop stepping immediately.
+        mgr.apply_api_oc(&[(
+            0,
+            pci0.clone(),
+            OverlayGpuOc {
+                fan: Some(OverlayFanSetting::Auto {
+                    target_c: Some(62),
+                    min_pct: Some(40),
+                    max_pct: Some(90),
+                }),
+                ..Default::default()
+            },
+        )])
+        .unwrap();
+        let out_auto = safety.tick(110, &hot_snap);
+        assert_eq!(out_auto.fan_commands.len(), 1);
+        assert_eq!(out_auto.fan_commands[0].duty_pct, 80); // 77 + 3 slew step
+
+        // 4. Live /control/oc reset -> SafetyLoop stops overriding hardware auto-fan.
+        mgr.reset_api_oc(&[(0, pci0.clone())]).unwrap();
+        let out_reset = safety.tick(120, &hot_snap);
+        assert!(out_reset.fan_commands.is_empty());
+
+        // 5. Re-apply after single-GPU rollback restores configured OC on GPU 0 (M5).
+        mgr.apply_api_oc(&[(
+            0,
+            pci0.clone(),
+            OverlayGpuOc {
+                lcore: Some(2050),
+                ..Default::default()
+            },
+        )])
+        .unwrap();
+        let before_reapply = backend.applied.lock().unwrap().len();
+        mgr.rollback_device(pci0.as_str());
+        mgr.reapply_device(&pci0, true);
+        assert_eq!(backend.applied.lock().unwrap().len(), before_reapply + 1);
     }
 }

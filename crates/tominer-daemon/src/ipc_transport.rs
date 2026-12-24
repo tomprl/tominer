@@ -27,6 +27,15 @@ const AUTH_HEX_LEN: usize = IPC_TOKEN_BYTES * 2;
 const AUTH_ACK_OK: u8 = 0x01;
 #[cfg(any(windows, test))]
 const AUTH_ACK_ERR: u8 = 0x00;
+/// Maximum concurrent unauthenticated loopback peers allowed during worker IPC handshake.
+#[cfg(any(windows, test))]
+const MAX_CONCURRENT_AUTH_PEERS: usize = 16;
+/// Maximum per-peer read/write I/O timeout during worker IPC authentication handshake.
+#[cfg(any(windows, test))]
+const PEER_AUTH_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Bounded timeout for best-effort rejection ack writes to unauthorized peers.
+#[cfg(any(windows, test))]
+const REJECT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Converts a standard Unix domain stream socket into non-blocking Tokio `UnixStream`.
 #[cfg(unix)]
@@ -53,12 +62,104 @@ pub struct LoopbackTokenListener {
     token_hex: String,
 }
 
+/// Binds `127.0.0.1:0` with `SO_EXCLUSIVEADDRUSE` on Windows so no other local process can
+/// steal or share the ephemeral loopback IPC port via `SO_REUSEADDR`.
+#[cfg(windows)]
+fn bind_exclusive_loopback_listener() -> io::Result<std::net::TcpListener> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+
+    const AF_INET: i32 = 2;
+    const SOCK_STREAM: i32 = 1;
+    const IPPROTO_TCP: i32 = 6;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_EXCLUSIVEADDRUSE: i32 = !0x0004i32; // -5
+    const INVALID_SOCKET: usize = usize::MAX;
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+    const _: () = assert!(std::mem::size_of::<SockAddrIn>() == 16);
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, sock_type: i32, protocol: i32) -> usize;
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const c_void,
+            optlen: i32,
+        ) -> i32;
+        fn bind(s: usize, name: *const SockAddrIn, namelen: i32) -> i32;
+        fn listen(s: usize, backlog: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    // Ensure std has initialized WinSock (`WSAStartup`) cleanly.
+    let _wsa_init = std::net::UdpSocket::bind("127.0.0.1:0")?;
+
+    // SAFETY: Standard WinSock2 TCP socket creation + `SO_EXCLUSIVEADDRUSE` + loopback bind/listen.
+    // On any error prior to `TcpListener::from_raw_socket`, `sock` is closed via `closesocket`.
+    unsafe {
+        let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if sock == INVALID_SOCKET {
+            return Err(io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+
+        let exclusive: i32 = 1;
+        if setsockopt(
+            sock,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&exclusive as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as i32,
+        ) != 0
+        {
+            let err = io::Error::from_raw_os_error(WSAGetLastError());
+            closesocket(sock);
+            return Err(err);
+        }
+
+        let addr = SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: 0,
+            sin_addr: [127, 0, 0, 1],
+            sin_zero: [0; 8],
+        };
+        if bind(sock, &addr, std::mem::size_of::<SockAddrIn>() as i32) != 0 {
+            let err = io::Error::from_raw_os_error(WSAGetLastError());
+            closesocket(sock);
+            return Err(err);
+        }
+
+        if listen(sock, 128) != 0 {
+            let err = io::Error::from_raw_os_error(WSAGetLastError());
+            closesocket(sock);
+            return Err(err);
+        }
+
+        Ok(std::net::TcpListener::from_raw_socket(sock as RawSocket))
+    }
+}
+
+#[cfg(all(not(windows), test))]
+fn bind_exclusive_loopback_listener() -> io::Result<std::net::TcpListener> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+}
+
 #[cfg(any(windows, test))]
 impl LoopbackTokenListener {
-    /// Binds `127.0.0.1:0` and generates a fresh 256-bit CSPRNG hex authentication token.
+    /// Binds `127.0.0.1:0` (with `SO_EXCLUSIVEADDRUSE` on Windows) and generates a fresh 256-bit
+    /// CSPRNG hex authentication token.
     pub fn bind() -> io::Result<Self> {
         let token_hex = generate_token_256_hex()?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let listener = bind_exclusive_loopback_listener()?;
         let addr = listener.local_addr()?;
         Ok(Self {
             listener,
@@ -79,67 +180,94 @@ impl LoopbackTokenListener {
 
     /// Accepts a single authenticated worker connection within `timeout`.
     ///
-    /// Unauthorized or malformed loopback probes are rejected and closed without aborting the
-    /// accept loop before `timeout` elapses (matching `accept_authenticated_async`).
+    /// Peer authentication runs concurrently in bounded worker threads so slow or silent
+    /// unauthorized loopback probes cannot starve the legitimate worker handshake.
     #[cfg(any(windows, test))]
     pub fn accept_authenticated_once(
         &self,
         timeout: std::time::Duration,
     ) -> io::Result<std::net::TcpStream> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        struct ActivePeerGuard(Arc<AtomicUsize>);
+        impl Drop for ActivePeerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         self.listener.set_nonblocking(true)?;
         let deadline = std::time::Instant::now() + timeout;
+        let active_peers = Arc::new(AtomicUsize::new(0));
+        let (ok_tx, ok_rx) = mpsc::channel::<std::net::TcpStream>();
+
         loop {
+            if let Ok(stream) = ok_rx.try_recv() {
+                return Ok(stream);
+            }
+
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for worker IPC connection",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+
             match self.listener.accept() {
                 Ok((mut stream, peer)) => {
                     if !peer.ip().is_loopback() {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
-                        if std::time::Instant::now() >= deadline {
+                        continue;
+                    }
+                    let prev = active_peers.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_AUTH_PEERS {
+                        active_peers.fetch_sub(1, Ordering::AcqRel);
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
+                    let guard = ActivePeerGuard(Arc::clone(&active_peers));
+                    let expected = self.token_hex.clone();
+                    let tx = ok_tx.clone();
+                    let io_timeout = remaining.min(PEER_AUTH_IO_TIMEOUT);
+                    // If thread spawning fails, dropping the closure drops `guard` (decrementing
+                    // `active_peers`) and closes `stream`.
+                    let _ = std::thread::Builder::new()
+                        .name("tominer-ipc-auth".to_string())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(io_timeout));
+                            let _ = stream.set_write_timeout(Some(io_timeout));
+                            match verify_client_greeting_sync(&mut stream, &expected) {
+                                Ok(()) => {
+                                    let _ = stream.set_read_timeout(None);
+                                    let _ = stream.set_write_timeout(None);
+                                    if let Err(mpsc::SendError(s)) = tx.send(stream) {
+                                        let _ = s.shutdown(std::net::Shutdown::Both);
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                                }
+                            }
+                        });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let wait = remaining.min(std::time::Duration::from_millis(5));
+                    match ok_rx.recv_timeout(wait) {
+                        Ok(stream) => return Ok(stream),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 "timed out waiting for worker IPC connection",
                             ));
                         }
-                        continue;
                     }
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_nodelay(true);
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        let _ = stream.shutdown(std::net::Shutdown::Both);
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "timed out waiting for worker IPC connection",
-                        ));
-                    }
-                    let io_timeout = remaining.min(std::time::Duration::from_secs(2));
-                    let _ = stream.set_read_timeout(Some(io_timeout));
-                    let _ = stream.set_write_timeout(Some(io_timeout));
-                    match verify_client_greeting_sync(&mut stream, &self.token_hex) {
-                        Ok(()) => {
-                            let _ = stream.set_read_timeout(None);
-                            let _ = stream.set_write_timeout(None);
-                            return Ok(stream);
-                        }
-                        Err(_) => {
-                            let _ = stream.shutdown(std::net::Shutdown::Both);
-                            if std::time::Instant::now() >= deadline {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    "timed out waiting for worker IPC connection",
-                                ));
-                            }
-                            continue;
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "timed out waiting for worker IPC connection",
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 Err(e) => return Err(e),
             }
@@ -168,53 +296,111 @@ pub struct AsyncLoopbackTokenListener {
 impl AsyncLoopbackTokenListener {
     /// Accepts and authenticates the worker connection within `timeout`.
     ///
-    /// Unauthorized loopback probes are rejected and closed without aborting the accept loop.
+    /// Authenticates loopback peers concurrently under a strict concurrency cap with bounded
+    /// read AND write timeouts so silent/slow rogue clients cannot starve a legitimate worker.
     pub async fn accept_authenticated_async(
         &self,
         timeout: std::time::Duration,
     ) -> io::Result<tokio::net::TcpStream> {
+        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::{mpsc, Semaphore};
+        use tokio::task::JoinSet;
 
         let deadline = tokio::time::Instant::now() + timeout;
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_AUTH_PEERS));
+        let (ok_tx, mut ok_rx) = mpsc::channel::<tokio::net::TcpStream>(1);
+        let mut auth_tasks: JoinSet<()> = JoinSet::new();
+
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let now = tokio::time::Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
+                auth_tasks.abort_all();
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "timed out waiting for authenticated worker TCP IPC connection",
                 ));
             }
-            let (mut stream, peer) =
-                tokio::time::timeout(remaining, self.listener.accept())
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "timed out waiting for worker TCP IPC accept",
-                        )
-                    })??;
 
-            if !peer.ip().is_loopback() {
-                continue;
-            }
-            let _ = stream.set_nodelay(true);
+            tokio::select! {
+                biased;
 
-            let mut buf = [0u8; 4 + AUTH_HEX_LEN];
-            let auth_res = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                stream.read_exact(&mut buf),
-            )
-            .await;
-
-            match auth_res {
-                Ok(Ok(_)) if &buf[..4] == AUTH_MAGIC && constant_time_eq(&buf[4..], self.token_hex.as_bytes()) => {
-                    stream.write_all(&[AUTH_ACK_OK]).await?;
-                    stream.flush().await?;
+                Some(stream) = ok_rx.recv() => {
+                    auth_tasks.abort_all();
                     return Ok(stream);
                 }
-                _ => {
-                    let _ = stream.write_all(&[AUTH_ACK_ERR]).await;
-                    let _ = stream.shutdown().await;
+
+                // Reap finished auth tasks so JoinSet stays bounded.
+                Some(_) = auth_tasks.join_next(), if !auth_tasks.is_empty() => {}
+
+                accept_res = tokio::time::timeout_at(deadline, self.listener.accept()) => {
+                    let (mut stream, peer) = match accept_res {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(e)) => {
+                            auth_tasks.abort_all();
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            auth_tasks.abort_all();
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for worker TCP IPC accept",
+                            ));
+                        }
+                    };
+
+                    if !peer.ip().is_loopback() {
+                        let _ = stream.shutdown().await;
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                        let _ = stream.shutdown().await;
+                        continue;
+                    };
+
+                    let expected = self.token_hex.clone();
+                    let tx = ok_tx.clone();
+                    let io_timeout = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(PEER_AUTH_IO_TIMEOUT);
+
+                    auth_tasks.spawn(async move {
+                        let _permit = permit;
+                        let _ = stream.set_nodelay(true);
+                        let mut buf = [0u8; 4 + AUTH_HEX_LEN];
+                        let read_res =
+                            tokio::time::timeout(io_timeout, stream.read_exact(&mut buf)).await;
+                        let valid = matches!(read_res, Ok(Ok(_)))
+                            && &buf[..4] == AUTH_MAGIC
+                            && constant_time_eq(&buf[4..], expected.as_bytes());
+                        if valid {
+                            let ack_res = tokio::time::timeout(io_timeout, async {
+                                stream.write_all(&[AUTH_ACK_OK]).await?;
+                                stream.flush().await
+                            })
+                            .await;
+                            if matches!(ack_res, Ok(Ok(()))) {
+                                if let Err(mpsc::error::TrySendError::Full(mut s))
+                                | Err(mpsc::error::TrySendError::Closed(mut s)) =
+                                    tx.try_send(stream)
+                                {
+                                    let _ = s.shutdown().await;
+                                }
+                                return;
+                            }
+                        } else {
+                            let _ = tokio::time::timeout(
+                                REJECT_ACK_TIMEOUT.min(io_timeout),
+                                async {
+                                    let _ = stream.write_all(&[AUTH_ACK_ERR]).await;
+                                    let _ = stream.flush().await;
+                                },
+                            )
+                            .await;
+                        }
+                        let _ = stream.shutdown().await;
+                    });
                 }
             }
         }
@@ -500,6 +686,68 @@ mod tests {
         .unwrap();
         assert!(valid_res.is_ok());
         assert!(accept_task.await.unwrap().is_ok());
+    }
+
+    #[test]
+    fn sync_loopback_listener_not_starved_by_silent_rogue_peers() {
+        let listener = LoopbackTokenListener::bind().unwrap();
+        let addr = listener.addr();
+        let token = listener.token().to_string();
+
+        let srv = std::thread::spawn(move || {
+            listener.accept_authenticated_once(Duration::from_secs(3))
+        });
+
+        // Open 4 silent rogue connections that send zero bytes (would stall serial auth 8 s).
+        let _rogues: Vec<std::net::TcpStream> = (0..4)
+            .map(|_| std::net::TcpStream::connect(addr).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(30));
+
+        let t0 = std::time::Instant::now();
+        let valid_client = connect_worker_with(&addr.to_string(), &token);
+        let elapsed = t0.elapsed();
+        assert!(valid_client.is_ok(), "legitimate worker should authenticate despite stalled peers");
+        assert!(srv.join().unwrap().is_ok());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "legitimate worker handshake took too long ({elapsed:?}), starved by silent peers"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_loopback_listener_not_starved_by_silent_rogue_peers() {
+        let listener = LoopbackTokenListener::bind().unwrap();
+        let addr = listener.addr();
+        let token = listener.token().to_string();
+        let async_listener = listener.into_async().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            async_listener
+                .accept_authenticated_async(Duration::from_secs(3))
+                .await
+        });
+
+        let mut rogues = Vec::new();
+        for _ in 0..4 {
+            rogues.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let t0 = std::time::Instant::now();
+        let valid_res = tokio::task::spawn_blocking(move || {
+            connect_worker_with(&addr.to_string(), &token)
+        })
+        .await
+        .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(valid_res.is_ok());
+        assert!(accept_task.await.unwrap().is_ok());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "async worker handshake took too long ({elapsed:?}), starved by silent peers"
+        );
+        drop(rogues);
     }
 
     #[cfg(unix)]
