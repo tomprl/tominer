@@ -429,13 +429,8 @@ pub fn run_hook_script(
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;
-        WinJobObject::create_kill_on_close().and_then(|j| {
-            if j.assign_process(child.as_raw_handle()) {
-                Some(j)
-            } else {
-                None
-            }
-        })
+        WinJobObject::create_kill_on_close()
+            .filter(|j| j.assign_process(child.as_raw_handle()))
     };
 
     // Drain stdout and stderr concurrently in bounded reader threads while polling exit/timeout
