@@ -100,8 +100,9 @@ pub struct CiAllReport {
     pub bundles: Vec<VerifiedBundleSummary>,
 }
 
-fn resolve_target_base(root: &Path) -> PathBuf {
+pub(crate) fn resolve_target_base(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .map(|p| if p.is_absolute() { p } else { root.join(p) })
         .unwrap_or_else(|| root.join("target"))

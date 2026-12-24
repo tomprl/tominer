@@ -163,6 +163,16 @@ pub struct Elf64AuditReport {
     pub dt_needed: Vec<String>,
 }
 
+const MAX_PE_IMPORT_DESCRIPTORS: usize = 4096;
+const MAX_PE_DLL_NAME_LEN: usize = 512;
+
+struct PeSectionBounds {
+    virtual_address: u32,
+    virtual_size: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PeAuditReport {
     pub dynamic_base: bool,
@@ -171,6 +181,7 @@ pub struct PeAuditReport {
     pub guard_cf: bool,
     pub rwx_sections: usize,
     pub section_count: usize,
+    pub imported_dlls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -285,12 +296,21 @@ pub fn audit_elf64_bytes(bytes: &[u8]) -> Result<Elf64AuditReport, HardeningErro
     let mut needed_offsets: Vec<usize> = Vec::new();
 
     if let Some((dyn_off, dyn_sz)) = dynamic_range {
-        let dyn_end = dyn_off.checked_add(dyn_sz).unwrap_or(bytes.len()).min(bytes.len());
+        let dyn_end = dyn_off
+            .checked_add(dyn_sz)
+            .ok_or_else(|| HardeningError::MalformedBinary("PT_DYNAMIC range overflow".to_string()))?
+            .min(bytes.len());
         let mut cur = dyn_off;
-        while cur + 16 <= dyn_end {
+        while let Some(entry_end) = cur.checked_add(16) {
+            if entry_end > dyn_end {
+                break;
+            }
+            let val_off = cur
+                .checked_add(8)
+                .ok_or_else(|| HardeningError::MalformedBinary("PT_DYNAMIC entry overflow".to_string()))?;
             let d_tag = read_i64_le(bytes, cur)?;
-            let d_val = read_u64_le(bytes, cur + 8)?;
-            cur += 16;
+            let d_val = read_u64_le(bytes, val_off)?;
+            cur = entry_end;
 
             if d_tag == DT_NULL {
                 break;
@@ -408,18 +428,33 @@ fn audit_pe32_plus_bytes_inner(
     }
 
     let e_lfanew = read_u32_le(bytes, 0x3c)? as usize;
-    if e_lfanew + 24 > bytes.len() || &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+    let pe_hdr_end = e_lfanew
+        .checked_add(24)
+        .ok_or_else(|| HardeningError::MalformedBinary("e_lfanew overflow".to_string()))?;
+    let sig_end = e_lfanew
+        .checked_add(4)
+        .ok_or_else(|| HardeningError::MalformedBinary("PE signature offset overflow".to_string()))?;
+    if pe_hdr_end > bytes.len() || bytes.get(e_lfanew..sig_end) != Some(b"PE\0\0".as_slice()) {
         return Err(HardeningError::MalformedBinary(
             "missing PE\\0\\0 signature".to_string(),
         ));
     }
 
-    let coff_off = e_lfanew + 4;
-    let num_sections = read_u16_le(bytes, coff_off + 2)? as usize;
-    let size_of_opt_hdr = read_u16_le(bytes, coff_off + 16)? as usize;
-    let opt_off = coff_off + 20;
+    let coff_off = sig_end;
+    let num_sections = read_u16_le(bytes, coff_off.checked_add(2).ok_or_else(|| {
+        HardeningError::MalformedBinary("COFF num_sections offset overflow".to_string())
+    })?)? as usize;
+    let size_of_opt_hdr = read_u16_le(bytes, coff_off.checked_add(16).ok_or_else(|| {
+        HardeningError::MalformedBinary("COFF size_of_opt_hdr offset overflow".to_string())
+    })?)? as usize;
+    let opt_off = coff_off
+        .checked_add(20)
+        .ok_or_else(|| HardeningError::MalformedBinary("PE optional header offset overflow".to_string()))?;
+    let sec_table_off = opt_off
+        .checked_add(size_of_opt_hdr)
+        .ok_or_else(|| HardeningError::MalformedBinary("PE optional header size overflow".to_string()))?;
 
-    if size_of_opt_hdr < 72 || opt_off + size_of_opt_hdr > bytes.len() {
+    if size_of_opt_hdr < 72 || sec_table_off > bytes.len() {
         return Err(HardeningError::MalformedBinary(
             "PE32+ optional header truncated".to_string(),
         ));
@@ -432,28 +467,50 @@ fn audit_pe32_plus_bytes_inner(
         )));
     }
 
-    let dll_chars = read_u16_le(bytes, opt_off + 70)?;
+    let dll_chars = read_u16_le(bytes, opt_off.checked_add(70).ok_or_else(|| {
+        HardeningError::MalformedBinary("PE32+ DllCharacteristics offset overflow".to_string())
+    })?)?;
     let dynamic_base = (dll_chars & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0;
     let high_entropy_va = (dll_chars & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) != 0;
     let nx_compat = (dll_chars & IMAGE_DLLCHARACTERISTICS_NX_COMPAT) != 0;
     let guard_cf = (dll_chars & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0;
 
-    let sec_table_off = opt_off + size_of_opt_hdr;
+    let mut sections = Vec::with_capacity(num_sections);
     let mut rwx_sections = 0usize;
     for i in 0..num_sections {
-        let sec_off = sec_table_off + i * 40;
-        if sec_off + 40 > bytes.len() {
+        let sec_delta = i
+            .checked_mul(40)
+            .ok_or_else(|| HardeningError::MalformedBinary("PE section index overflow".to_string()))?;
+        let sec_off = sec_table_off
+            .checked_add(sec_delta)
+            .ok_or_else(|| HardeningError::MalformedBinary("PE section offset overflow".to_string()))?;
+        let sec_end = sec_off
+            .checked_add(40)
+            .ok_or_else(|| HardeningError::MalformedBinary("PE section end overflow".to_string()))?;
+        if sec_end > bytes.len() {
             return Err(HardeningError::MalformedBinary(
                 "PE section header out of bounds".to_string(),
             ));
         }
+        let virtual_size = read_u32_le(bytes, sec_off + 8)?;
+        let virtual_address = read_u32_le(bytes, sec_off + 12)?;
+        let raw_size = read_u32_le(bytes, sec_off + 16)?;
+        let raw_ptr = read_u32_le(bytes, sec_off + 20)?;
         let characteristics = read_u32_le(bytes, sec_off + 36)?;
         if (characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE))
             == (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE)
         {
             rwx_sections += 1;
         }
+        sections.push(PeSectionBounds {
+            virtual_address,
+            virtual_size,
+            raw_size,
+            raw_ptr,
+        });
     }
+
+    let imported_dlls = extract_pe32_plus_imports(bytes, opt_off, size_of_opt_hdr, &sections)?;
 
     let mut violations = Vec::new();
     if enforce_dll_characteristics {
@@ -477,6 +534,14 @@ fn audit_pe32_plus_bytes_inner(
         violations.push(format!("found {rwx_sections} RWX PE section(s)"));
     }
 
+    for dll in &imported_dlls {
+        if is_forbidden_gpu_dll_import(dll) {
+            violations.push(format!(
+                "forbidden compile-time GPU DLL import in IMAGE_DIRECTORY_ENTRY_IMPORT: '{dll}' (dlopen-only invariant violated)"
+            ));
+        }
+    }
+
     for marker in scan_forbidden_markers(bytes, FORBIDDEN_BINARY_MARKERS) {
         violations.push(format!("forbidden binary marker detected: {marker}"));
     }
@@ -492,7 +557,143 @@ fn audit_pe32_plus_bytes_inner(
         guard_cf,
         rwx_sections,
         section_count: num_sections,
+        imported_dlls,
     })
+}
+
+fn pe_rva_to_offset(rva: u32, sections: &[PeSectionBounds], file_len: usize) -> Option<usize> {
+    for sec in sections {
+        let mapped_len = if sec.virtual_size > 0 {
+            sec.virtual_size.min(sec.raw_size)
+        } else {
+            sec.raw_size
+        };
+        if rva >= sec.virtual_address {
+            let delta = rva - sec.virtual_address;
+            if delta < mapped_len {
+                let off = usize::try_from(sec.raw_ptr)
+                    .ok()?
+                    .checked_add(usize::try_from(delta).ok()?)?;
+                if off < file_len {
+                    return Some(off);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_forbidden_gpu_dll_import(dll_name: &str) -> bool {
+    let lower = dll_name.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    base == "nvcuda.dll"
+        || base == "nvml.dll"
+        || base == "opencl.dll"
+        || (base.starts_with("amdhip64") && base.ends_with(".dll"))
+}
+
+fn extract_pe32_plus_imports(
+    bytes: &[u8],
+    opt_off: usize,
+    size_of_opt_hdr: usize,
+    sections: &[PeSectionBounds],
+) -> Result<Vec<String>, HardeningError> {
+    if size_of_opt_hdr < 112 {
+        return Ok(Vec::new());
+    }
+    let num_rva_and_sizes = read_u32_le(
+        bytes,
+        opt_off.checked_add(108).ok_or_else(|| {
+            HardeningError::MalformedBinary("NumberOfRvaAndSizes offset overflow".to_string())
+        })?,
+    )?;
+    if num_rva_and_sizes <= 1 {
+        return Ok(Vec::new());
+    }
+    if size_of_opt_hdr < 128 {
+        return Err(HardeningError::MalformedBinary(
+            "PE32+ optional header truncated before IMAGE_DIRECTORY_ENTRY_IMPORT".to_string(),
+        ));
+    }
+
+    let import_dir_off = opt_off.checked_add(120).ok_or_else(|| {
+        HardeningError::MalformedBinary("import directory offset overflow".to_string())
+    })?;
+    let import_rva = read_u32_le(bytes, import_dir_off)?;
+    let import_size = read_u32_le(
+        bytes,
+        import_dir_off.checked_add(4).ok_or_else(|| {
+            HardeningError::MalformedBinary("import directory size offset overflow".to_string())
+        })?,
+    )?;
+    if import_rva == 0 {
+        return Ok(Vec::new());
+    }
+
+    let import_off = pe_rva_to_offset(import_rva, sections, bytes.len()).ok_or_else(|| {
+        HardeningError::MalformedBinary(format!(
+            "failed to map IMAGE_DIRECTORY_ENTRY_IMPORT RVA 0x{import_rva:x}"
+        ))
+    })?;
+    let import_end = if import_size > 0 {
+        import_off
+            .checked_add(import_size as usize)
+            .ok_or_else(|| {
+                HardeningError::MalformedBinary("PE import table range overflow".to_string())
+            })?
+            .min(bytes.len())
+    } else {
+        bytes.len()
+    };
+
+    let mut dlls = Vec::new();
+    let mut cur = import_off;
+    for _ in 0..MAX_PE_IMPORT_DESCRIPTORS {
+        let desc_end = cur.checked_add(20).ok_or_else(|| {
+            HardeningError::MalformedBinary("PE import descriptor offset overflow".to_string())
+        })?;
+        if desc_end > import_end {
+            break;
+        }
+        let orig_first_thunk = read_u32_le(bytes, cur)?;
+        let time_date_stamp = read_u32_le(bytes, cur + 4)?;
+        let forwarder_chain = read_u32_le(bytes, cur + 8)?;
+        let name_rva = read_u32_le(bytes, cur + 12)?;
+        let first_thunk = read_u32_le(bytes, cur + 16)?;
+        cur = desc_end;
+
+        if orig_first_thunk == 0
+            && time_date_stamp == 0
+            && forwarder_chain == 0
+            && name_rva == 0
+            && first_thunk == 0
+        {
+            break;
+        }
+        if name_rva == 0 {
+            return Err(HardeningError::MalformedBinary(
+                "PE import descriptor has zero Name RVA".to_string(),
+            ));
+        }
+
+        let name_off = pe_rva_to_offset(name_rva, sections, bytes.len()).ok_or_else(|| {
+            HardeningError::MalformedBinary(format!(
+                "failed to map PE import DLL name RVA 0x{name_rva:x}"
+            ))
+        })?;
+        let max_end = name_off
+            .saturating_add(MAX_PE_DLL_NAME_LEN)
+            .min(bytes.len());
+        let tail = bytes.get(name_off..max_end).ok_or_else(|| {
+            HardeningError::MalformedBinary("PE import DLL name out of bounds".to_string())
+        })?;
+        let nul_pos = tail.iter().position(|&b| b == 0).ok_or_else(|| {
+            HardeningError::MalformedBinary("unterminated PE import DLL name".to_string())
+        })?;
+        dlls.push(String::from_utf8_lossy(&tail[..nul_pos]).into_owned());
+    }
+
+    Ok(dlls)
 }
 
 /// Scans a compiled release binary or `.prlkb` bundle for leaked host user paths,
@@ -810,7 +1011,9 @@ fn extract_dt_needed(
 
     let mut out = Vec::with_capacity(needed_offsets.len());
     for &rel_off in needed_offsets {
-        let start = strtab_off.saturating_add(rel_off);
+        let start = strtab_off.checked_add(rel_off).ok_or_else(|| {
+            HardeningError::MalformedBinary("DT_NEEDED offset overflow".to_string())
+        })?;
         if start >= strtab_end {
             return Err(HardeningError::MalformedBinary(
                 "DT_NEEDED offset outside DT_STRTAB".to_string(),
@@ -845,7 +1048,10 @@ fn parse_gnu_property_notes(bytes: &[u8], note_ranges: &[(usize, usize)]) -> (bo
     for &(start, size) in note_ranges {
         let end = start.saturating_add(size).min(bytes.len());
         let mut cur = start;
-        while cur + 12 <= end {
+        while let Some(hdr_end) = cur.checked_add(12) {
+            if hdr_end > end {
+                break;
+            }
             let Ok(namesz) = read_u32_le(bytes, cur) else {
                 break;
             };
@@ -855,32 +1061,55 @@ fn parse_gnu_property_notes(bytes: &[u8], note_ranges: &[(usize, usize)]) -> (bo
             let Ok(ntype) = read_u32_le(bytes, cur + 8) else {
                 break;
             };
-            cur += 12;
+            cur = hdr_end;
 
-            let name_aligned = align_up(namesz as usize, 4);
-            let desc_aligned = align_up(descsz as usize, 4);
-            if cur + name_aligned + desc_aligned > end {
+            let Some(name_aligned) = checked_align_up(namesz as usize, 4) else {
+                break;
+            };
+            let Some(desc_aligned) = checked_align_up(descsz as usize, 4) else {
+                break;
+            };
+            let Some(note_end) = cur
+                .checked_add(name_aligned)
+                .and_then(|v| v.checked_add(desc_aligned))
+            else {
+                break;
+            };
+            if note_end > end {
                 break;
             }
 
-            let name_bytes = &bytes[cur..cur + (namesz as usize)];
+            let Some(name_end) = cur.checked_add(namesz as usize) else {
+                break;
+            };
+            let name_bytes = &bytes[cur..name_end];
             let desc_start = cur + name_aligned;
-            let desc_end = desc_start + (descsz as usize);
-            cur = desc_start + desc_aligned;
+            let Some(desc_end) = desc_start.checked_add(descsz as usize) else {
+                break;
+            };
+            cur = note_end;
 
             if ntype == NT_GNU_PROPERTY_TYPE_0 && name_bytes == b"GNU\0" {
                 gnu_property_present = true;
                 let mut prop_cur = desc_start;
-                while prop_cur + 8 <= desc_end {
+                while let Some(phdr_end) = prop_cur.checked_add(8) {
+                    if phdr_end > desc_end {
+                        break;
+                    }
                     let Ok(pr_type) = read_u32_le(bytes, prop_cur) else {
                         break;
                     };
                     let Ok(pr_datasz) = read_u32_le(bytes, prop_cur + 4) else {
                         break;
                     };
-                    prop_cur += 8;
-                    let data_aligned = align_up(pr_datasz as usize, 8);
-                    if prop_cur + (pr_datasz as usize) > desc_end {
+                    prop_cur = phdr_end;
+                    let Some(data_aligned) = checked_align_up(pr_datasz as usize, 8) else {
+                        break;
+                    };
+                    let Some(data_end) = prop_cur.checked_add(pr_datasz as usize) else {
+                        break;
+                    };
+                    if data_end > desc_end {
                         break;
                     }
                     if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND && pr_datasz >= 4 {
@@ -918,10 +1147,16 @@ fn count_executable_nobits(
     }
     let mut count = 0usize;
     for i in 0..e_shnum {
+        let sh_delta = i
+            .checked_mul(e_shentsize)
+            .ok_or_else(|| HardeningError::MalformedBinary("shdr index overflow".to_string()))?;
         let off = e_shoff
-            .checked_add(i * e_shentsize)
+            .checked_add(sh_delta)
             .ok_or_else(|| HardeningError::MalformedBinary("shdr offset overflow".to_string()))?;
-        if off + 64 > bytes.len() {
+        let off_end = off
+            .checked_add(64)
+            .ok_or_else(|| HardeningError::MalformedBinary("shdr end overflow".to_string()))?;
+        if off_end > bytes.len() {
             return Err(HardeningError::MalformedBinary(
                 "section header out of bounds".to_string(),
             ));
@@ -952,27 +1187,39 @@ fn scan_forbidden_markers(haystack: &[u8], markers: &[EncodedMarker]) -> Vec<&'s
     hits
 }
 
-fn align_up(val: usize, align: usize) -> usize {
-    (val + align - 1) & !(align - 1)
+fn checked_align_up(val: usize, align: usize) -> Option<usize> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    val.checked_add(align - 1).map(|v| v & !(align - 1))
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, HardeningError> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| HardeningError::MalformedBinary(format!("u16 overflow at 0x{offset:x}")))?;
     let slice = bytes
-        .get(offset..offset + 2)
+        .get(offset..end)
         .ok_or_else(|| HardeningError::MalformedBinary(format!("u16 OOB at 0x{offset:x}")))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, HardeningError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| HardeningError::MalformedBinary(format!("u32 overflow at 0x{offset:x}")))?;
     let slice = bytes
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or_else(|| HardeningError::MalformedBinary(format!("u32 OOB at 0x{offset:x}")))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, HardeningError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| HardeningError::MalformedBinary(format!("u64 overflow at 0x{offset:x}")))?;
     let slice = bytes
-        .get(offset..offset + 8)
+        .get(offset..end)
         .ok_or_else(|| HardeningError::MalformedBinary(format!("u64 OOB at 0x{offset:x}")))?;
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -980,8 +1227,11 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, HardeningError> {
 }
 
 fn read_i64_le(bytes: &[u8], offset: usize) -> Result<i64, HardeningError> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| HardeningError::MalformedBinary(format!("i64 overflow at 0x{offset:x}")))?;
     let slice = bytes
-        .get(offset..offset + 8)
+        .get(offset..end)
         .ok_or_else(|| HardeningError::MalformedBinary(format!("i64 OOB at 0x{offset:x}")))?;
     Ok(i64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
@@ -1175,6 +1425,58 @@ mod tests {
         buf
     }
 
+    fn build_synthetic_pe32_plus_with_imports(
+        dll_chars: u16,
+        section_chars: u32,
+        imports: &[&str],
+        extra_payload: &[u8],
+    ) -> Vec<u8> {
+        let import_rva_base = 0x1000u32;
+        let idata_raw_off = 0x200usize;
+        let idata_size = 0x200u32;
+        let mut buf = vec![0u8; 0x400 + extra_payload.len()];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // COFF: num_sections=1, size_of_opt=240 (includes PE32+ data directories)
+        buf[0x84 + 2..0x84 + 4].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x84 + 16..0x84 + 18].copy_from_slice(&240u16.to_le_bytes());
+        // Optional header at 0x84 + 20 = 0x98
+        buf[0x98..0x9a].copy_from_slice(&PE32_PLUS_MAGIC.to_le_bytes());
+        buf[0x98 + 70..0x98 + 72].copy_from_slice(&dll_chars.to_le_bytes());
+        // NumberOfRvaAndSizes = 16
+        buf[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes());
+        // IMAGE_DIRECTORY_ENTRY_IMPORT (index 1, at opt_off + 120)
+        if !imports.is_empty() {
+            let dir_size = ((imports.len() + 1) * 20) as u32;
+            buf[0x98 + 120..0x98 + 124].copy_from_slice(&import_rva_base.to_le_bytes());
+            buf[0x98 + 124..0x98 + 128].copy_from_slice(&dir_size.to_le_bytes());
+        }
+        // Section header at 0x98 + 240 = 0x188
+        buf[0x188 + 8..0x188 + 12].copy_from_slice(&idata_size.to_le_bytes());
+        buf[0x188 + 12..0x188 + 16].copy_from_slice(&import_rva_base.to_le_bytes());
+        buf[0x188 + 16..0x188 + 20].copy_from_slice(&idata_size.to_le_bytes());
+        buf[0x188 + 20..0x188 + 24].copy_from_slice(&(idata_raw_off as u32).to_le_bytes());
+        buf[0x188 + 36..0x188 + 40].copy_from_slice(&section_chars.to_le_bytes());
+
+        // Write IMAGE_IMPORT_DESCRIPTOR array and NUL-terminated DLL names into .idata
+        let mut name_cursor = idata_raw_off + (imports.len() + 1) * 20;
+        for (i, dll) in imports.iter().enumerate() {
+            let desc_off = idata_raw_off + i * 20;
+            let name_rva = import_rva_base + (name_cursor - idata_raw_off) as u32;
+            buf[desc_off + 12..desc_off + 16].copy_from_slice(&name_rva.to_le_bytes());
+            let end = name_cursor + dll.len();
+            buf[name_cursor..end].copy_from_slice(dll.as_bytes());
+            buf[end] = 0;
+            name_cursor = end + 1;
+        }
+
+        if !extra_payload.is_empty() {
+            buf[0x400..0x400 + extra_payload.len()].copy_from_slice(extra_payload);
+        }
+        buf
+    }
+
     #[test]
     fn elf64_hardened_binary_passes_and_reports_cet() {
         let bytes = build_synthetic_elf64(&Elf64BuilderOpts::default());
@@ -1287,6 +1589,62 @@ mod tests {
             .collect();
         let winring = build_synthetic_pe32_plus(good_chars, 0x6000_0020, &winring_payload);
         assert!(audit_pe32_plus_bytes(&winring).is_err());
+    }
+
+    #[test]
+    fn pe32_plus_import_table_allows_system_dlls_and_rejects_gpu_dlls() {
+        let good_chars = IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+            | IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA
+            | IMAGE_DLLCHARACTERISTICS_NX_COMPAT
+            | IMAGE_DLLCHARACTERISTICS_GUARD_CF;
+
+        let allowed = build_synthetic_pe32_plus_with_imports(
+            good_chars,
+            0x4000_0040,
+            &["KERNEL32.dll", "ws2_32.dll", "ntdll.dll"],
+            b"",
+        );
+        let report = audit_pe32_plus_bytes(&allowed).expect("system DLL imports must pass");
+        assert_eq!(
+            report.imported_dlls,
+            vec!["KERNEL32.dll", "ws2_32.dll", "ntdll.dll"]
+        );
+
+        for bad_dll in [
+            "nvcuda.dll",
+            "NVCUDA.DLL",
+            "amdhip64.dll",
+            "amdhip64_6.dll",
+            "AMDHIP64_7.DLL",
+            "nvml.dll",
+            "OpenCL.dll",
+        ] {
+            let bad = build_synthetic_pe32_plus_with_imports(
+                good_chars,
+                0x4000_0040,
+                &["KERNEL32.dll", bad_dll],
+                b"",
+            );
+            let err = audit_pe32_plus_bytes(&bad).unwrap_err();
+            assert!(
+                matches!(err, HardeningError::PeHardeningFailed(ref msg) if msg.contains(bad_dll)),
+                "expected forbidden GPU DLL rejection for {bad_dll}, got {err:?}"
+            );
+            let basic_err = audit_pe32_plus_basic_bytes(&bad).unwrap_err();
+            assert!(
+                matches!(basic_err, HardeningError::PeHardeningFailed(ref msg) if msg.contains(bad_dll)),
+                "expected basic PE audit to also reject {bad_dll}, got {basic_err:?}"
+            );
+        }
+
+        // Unmappable import directory RVA must fail closed.
+        let mut unmapped =
+            build_synthetic_pe32_plus_with_imports(good_chars, 0x4000_0040, &["KERNEL32.dll"], b"");
+        unmapped[0x98 + 120..0x98 + 124].copy_from_slice(&0x9000_0000u32.to_le_bytes());
+        assert!(matches!(
+            audit_pe32_plus_bytes(&unmapped),
+            Err(HardeningError::MalformedBinary(_))
+        ));
     }
 
     #[test]

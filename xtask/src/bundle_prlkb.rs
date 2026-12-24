@@ -103,8 +103,15 @@ pub struct VerifiedPrlkb {
 }
 
 #[inline]
+pub fn checked_align_up_64(val: usize) -> Option<usize> {
+    val.checked_add(PRLKB_ALIGN - 1)
+        .map(|v| v & !(PRLKB_ALIGN - 1))
+}
+
+#[inline]
+#[allow(dead_code)]
 pub fn align_up_64(val: usize) -> usize {
-    (val + (PRLKB_ALIGN - 1)) & !(PRLKB_ALIGN - 1)
+    checked_align_up_64(val).expect("align_up_64 overflow")
 }
 
 /// Validates raw code-object magic and architecture fields prior to packing or loading.
@@ -127,25 +134,33 @@ pub fn validate_code_object(
                     detail: format!("ELF payload too small ({} bytes)", payload.len()),
                 });
             }
-            if &payload[0..4] != b"\x7fELF" {
+            if payload.get(0..4) != Some(b"\x7fELF".as_slice()) {
                 return Err(BundleError::InvalidCodeObject {
                     artifact_id: artifact_id.to_string(),
                     detail: "missing \\x7fELF magic".to_string(),
                 });
             }
-            if payload[4] != 2 {
+            let ei_class = payload.get(4).copied().unwrap_or(0);
+            if ei_class != 2 {
                 return Err(BundleError::InvalidCodeObject {
                     artifact_id: artifact_id.to_string(),
-                    detail: format!("expected ELFCLASS64 (2), got {}", payload[4]),
+                    detail: format!("expected ELFCLASS64 (2), got {ei_class}"),
                 });
             }
-            if payload[5] != 1 {
+            let ei_data = payload.get(5).copied().unwrap_or(0);
+            if ei_data != 1 {
                 return Err(BundleError::InvalidCodeObject {
                     artifact_id: artifact_id.to_string(),
-                    detail: format!("expected ELFDATA2LSB (1), got {}", payload[5]),
+                    detail: format!("expected ELFDATA2LSB (1), got {ei_data}"),
                 });
             }
-            let machine = u16::from_le_bytes([payload[18], payload[19]]);
+            let machine_bytes = payload
+                .get(18..20)
+                .ok_or_else(|| BundleError::InvalidCodeObject {
+                    artifact_id: artifact_id.to_string(),
+                    detail: "ELF payload missing e_machine header bytes".to_string(),
+                })?;
+            let machine = u16::from_le_bytes([machine_bytes[0], machine_bytes[1]]);
             if machine != expected_machine {
                 return Err(BundleError::InvalidCodeObject {
                     artifact_id: artifact_id.to_string(),
@@ -167,17 +182,21 @@ pub fn validate_code_object(
             Ok(())
         }
         "ptx_text" => {
-            if !payload.ends_with(&[0u8]) {
-                return Err(BundleError::InvalidCodeObject {
+            let body = payload
+                .strip_suffix(&[0u8])
+                .ok_or_else(|| BundleError::InvalidCodeObject {
                     artifact_id: artifact_id.to_string(),
                     detail: "PTX payload must be NUL-terminated".to_string(),
+                })?;
+            if body.contains(&0u8) {
+                return Err(BundleError::InvalidCodeObject {
+                    artifact_id: artifact_id.to_string(),
+                    detail: "PTX payload contains interior NUL byte".to_string(),
                 });
             }
-            let text = std::str::from_utf8(&payload[..payload.len() - 1]).map_err(|e| {
-                BundleError::InvalidCodeObject {
-                    artifact_id: artifact_id.to_string(),
-                    detail: format!("PTX payload is not valid UTF-8: {e}"),
-                }
+            let text = std::str::from_utf8(body).map_err(|e| BundleError::InvalidCodeObject {
+                artifact_id: artifact_id.to_string(),
+                detail: format!("PTX payload is not valid UTF-8: {e}"),
             })?;
             if !text.starts_with(".version ") {
                 return Err(BundleError::InvalidCodeObject {
@@ -228,13 +247,19 @@ pub fn build_prlkb(
         item.symbols.sort();
         item.symbols.dedup();
 
-        let offset = (PRLKB_HEADER_LEN + payload_region.len()) as u64;
-        let length = item.payload.len() as u64;
+        let offset_usize = PRLKB_HEADER_LEN
+            .checked_add(payload_region.len())
+            .ok_or_else(|| BundleError::Verify("payload offset overflow".to_string()))?;
+        let offset = u64::try_from(offset_usize)
+            .map_err(|_| BundleError::Verify("payload offset exceeds u64".to_string()))?;
+        let length = u64::try_from(item.payload.len())
+            .map_err(|_| BundleError::Verify("payload length exceeds u64".to_string()))?;
         let digest = Sha256::digest(&item.payload);
         let sha256_hex = hex::encode(digest);
 
         payload_region.extend_from_slice(&item.payload);
-        let aligned = align_up_64(payload_region.len());
+        let aligned = checked_align_up_64(payload_region.len())
+            .ok_or_else(|| BundleError::Verify("payload alignment overflow".to_string()))?;
         payload_region.resize(aligned, 0u8);
 
         entries.push(PrlkbEntry {
@@ -265,13 +290,22 @@ pub fn build_prlkb(
         return Err(BundleError::ManifestTooLarge(manifest_bytes.len()));
     }
 
-    let payload_region_len = payload_region.len() as u64;
-    let manifest_offset = (PRLKB_HEADER_LEN as u64) + payload_region_len;
-    let manifest_len = manifest_bytes.len() as u32;
-    let entry_count = manifest.entries.len() as u32;
+    let payload_region_len = u64::try_from(payload_region.len())
+        .map_err(|_| BundleError::Verify("payload_region_len exceeds u64".to_string()))?;
+    let manifest_offset = (PRLKB_HEADER_LEN as u64)
+        .checked_add(payload_region_len)
+        .ok_or_else(|| BundleError::Verify("manifest_offset overflow".to_string()))?;
+    let manifest_len = u32::try_from(manifest_bytes.len())
+        .map_err(|_| BundleError::ManifestTooLarge(manifest_bytes.len()))?;
+    let entry_count = u32::try_from(manifest.entries.len())
+        .map_err(|_| BundleError::InvalidEntryCount(manifest.entries.len()))?;
     let manifest_sha256: [u8; 32] = Sha256::digest(&manifest_bytes).into();
 
-    let total_len = PRLKB_HEADER_LEN + payload_region.len() + manifest_bytes.len() + PRLKB_FOOTER_LEN;
+    let total_len = PRLKB_HEADER_LEN
+        .checked_add(payload_region.len())
+        .and_then(|v| v.checked_add(manifest_bytes.len()))
+        .and_then(|v| v.checked_add(PRLKB_FOOTER_LEN))
+        .ok_or_else(|| BundleError::Verify("bundle total_len overflow".to_string()))?;
     let mut out = Vec::with_capacity(total_len);
 
     // 64-byte header
@@ -363,9 +397,15 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
         )));
     }
 
-    let expected_total = (manifest_offset as usize)
-        .checked_add(manifest_len as usize)
-        .and_then(|v| v.checked_add(PRLKB_FOOTER_LEN))
+    let m_start = usize::try_from(manifest_offset)
+        .map_err(|_| BundleError::Verify("manifest_offset overflows usize".to_string()))?;
+    let m_len = usize::try_from(manifest_len)
+        .map_err(|_| BundleError::Verify("manifest_len overflows usize".to_string()))?;
+    let m_end = m_start
+        .checked_add(m_len)
+        .ok_or_else(|| BundleError::Verify("manifest end overflow".to_string()))?;
+    let expected_total = m_end
+        .checked_add(PRLKB_FOOTER_LEN)
         .ok_or_else(|| BundleError::Verify("size overflow".to_string()))?;
     if buf.len() != expected_total {
         return Err(BundleError::Verify(format!(
@@ -374,10 +414,10 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
         )));
     }
 
-    let m_start = manifest_offset as usize;
-    let m_end = m_start + manifest_len as usize;
-    let footer = &buf[m_end..];
-    if &footer[40..48] != PRLKB_FOOTER_MAGIC {
+    let footer = buf
+        .get(m_end..expected_total)
+        .ok_or_else(|| BundleError::Verify("footer out of bounds".to_string()))?;
+    if footer.get(40..48) != Some(PRLKB_FOOTER_MAGIC.as_slice()) {
         return Err(BundleError::Verify("bad footer magic".to_string()));
     }
     let echo = u64::from_le_bytes(footer[32..40].try_into().unwrap());
@@ -386,7 +426,9 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
             "footer manifest_offset_echo mismatch".to_string(),
         ));
     }
-    let manifest_bytes = &buf[m_start..m_end];
+    let manifest_bytes = buf
+        .get(m_start..m_end)
+        .ok_or_else(|| BundleError::Verify("manifest out of bounds".to_string()))?;
     let computed_manifest_sha: [u8; 32] = Sha256::digest(manifest_bytes).into();
     if computed_manifest_sha != footer[0..32] {
         return Err(BundleError::Verify("manifest SHA-256 mismatch".to_string()));
@@ -433,14 +475,18 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
         }
         prev_id = Some(&entry.artifact_id);
 
-        if entry.offset as usize != expected_offset {
+        let entry_offset = usize::try_from(entry.offset)
+            .map_err(|_| BundleError::Verify("entry offset overflows usize".to_string()))?;
+        if entry_offset != expected_offset {
             return Err(BundleError::Verify(format!(
                 "entry '{}' offset {} != expected {expected_offset}",
                 entry.artifact_id, entry.offset
             )));
         }
+        let entry_len = usize::try_from(entry.length)
+            .map_err(|_| BundleError::Verify("entry length overflows usize".to_string()))?;
         let end = expected_offset
-            .checked_add(entry.length as usize)
+            .checked_add(entry_len)
             .ok_or_else(|| BundleError::Verify("entry length overflow".to_string()))?;
         if end > m_start {
             return Err(BundleError::Verify(format!(
@@ -448,7 +494,9 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
                 entry.artifact_id
             )));
         }
-        let payload = &buf[expected_offset..end];
+        let payload = buf
+            .get(expected_offset..end)
+            .ok_or_else(|| BundleError::Verify("entry payload out of bounds".to_string()))?;
         let actual_sha = hex::encode(Sha256::digest(payload));
         if actual_sha != entry.sha256 {
             return Err(BundleError::Verify(format!(
@@ -458,14 +506,18 @@ pub fn verify_prlkb(buf: &[u8]) -> Result<VerifiedPrlkb, BundleError> {
         }
         validate_code_object(&entry.artifact_id, &entry.format, entry.elf_machine, payload)?;
 
-        let next_aligned = align_up_64(end);
+        let next_aligned = checked_align_up_64(end)
+            .ok_or_else(|| BundleError::Verify("entry alignment overflow".to_string()))?;
         if next_aligned > m_start {
             return Err(BundleError::Verify(format!(
                 "entry '{}' alignment extends past payload region",
                 entry.artifact_id
             )));
         }
-        if buf[end..next_aligned].iter().any(|&b| b != 0u8) {
+        let pad = buf
+            .get(end..next_aligned)
+            .ok_or_else(|| BundleError::Verify("alignment padding out of bounds".to_string()))?;
+        if pad.iter().any(|&b| b != 0u8) {
             return Err(BundleError::Verify(format!(
                 "non-zero alignment padding after '{}'",
                 entry.artifact_id
@@ -645,5 +697,21 @@ mod tests {
             verified.manifest.entries[1].elf_machine,
             Some(ELF_MACHINE_CUDA)
         );
+    }
+
+    #[test]
+    fn checked_align_up_64_handles_overflow_and_ptx_rejects_interior_nul() {
+        assert_eq!(checked_align_up_64(0), Some(0));
+        assert_eq!(checked_align_up_64(1), Some(64));
+        assert_eq!(checked_align_up_64(64), Some(64));
+        assert_eq!(checked_align_up_64(usize::MAX), None);
+        assert_eq!(checked_align_up_64(usize::MAX - 62), None);
+
+        let nul_ptx = b".version 8.4\n\0.target sm_89\n\0";
+        let err = validate_code_object("bad-ptx", "ptx_text", None, nul_ptx).unwrap_err();
+        assert!(matches!(
+            err,
+            BundleError::InvalidCodeObject { ref detail, .. } if detail.contains("interior NUL")
+        ));
     }
 }

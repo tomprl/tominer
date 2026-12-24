@@ -19,7 +19,8 @@ use crate::bundle_prlkb::{verify_prlkb, BundleError};
 use crate::hipcc::{build_hip_bundle, resolve_targets, HipBuildError, HipBuildOptions};
 use crate::nvcc::{build_cuda_bundle, NvccBuildError, NvccBuildOptions};
 use crate::release::{
-    run_build_release, run_ci_all, run_package_release, run_verify_release, ReleaseError,
+    resolve_target_base, run_build_release, run_ci_all, run_package_release, run_verify_release,
+    ReleaseError,
 };
 
 const FORBIDDEN_CORE_DEPS: &[&str] = &[
@@ -73,6 +74,9 @@ enum XtaskError {
 
     #[error("release verification/packaging failed: {0}")]
     Release(#[from] ReleaseError),
+
+    #[error("`--targets` and `--output` cannot be combined with `--vendor all`; run separately with `--vendor amd` or `--vendor cuda`")]
+    InvalidVendorAllFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -313,7 +317,7 @@ fn main() {
             out_dir,
             json,
         } => find_workspace_root().and_then(|root| {
-            let dest = out_dir.unwrap_or_else(|| root.join("target/release-bundle"));
+            let dest = out_dir.unwrap_or_else(|| resolve_target_base(&root).join("release-bundle"));
             run_package_release(&root, target.as_deref(), self_contained, &dest, json)
                 .map_err(XtaskError::from)
         }),
@@ -340,6 +344,17 @@ fn find_workspace_root() -> Result<PathBuf, XtaskError> {
     }
 }
 
+fn validate_build_kernels_flags(
+    vendor: KernelVendor,
+    has_targets: bool,
+    has_output: bool,
+) -> Result<(), XtaskError> {
+    if vendor == KernelVendor::All && (has_targets || has_output) {
+        return Err(XtaskError::InvalidVendorAllFlags);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_build_kernels(
     vendor: KernelVendor,
@@ -352,6 +367,7 @@ fn run_build_kernels(
     no_clang_ptx: bool,
     json_output: bool,
 ) -> Result<(), XtaskError> {
+    validate_build_kernels_flags(vendor, targets.is_some(), output.is_some())?;
     let root = find_workspace_root()?;
     match vendor {
         KernelVendor::Amd => {
@@ -393,7 +409,8 @@ fn run_build_amd(
     json_output: bool,
 ) -> Result<(), XtaskError> {
     let resolved_targets = resolve_targets(targets, all_amd);
-    let output_path = output.unwrap_or_else(|| root.join("target/prlkb/tominer-hip.prlkb"));
+    let output_path =
+        output.unwrap_or_else(|| resolve_target_base(root).join("prlkb/tominer-hip.prlkb"));
     let opts = HipBuildOptions {
         targets: resolved_targets,
         output_path,
@@ -442,7 +459,8 @@ fn run_build_cuda(
     no_clang_ptx: bool,
     json_output: bool,
 ) -> Result<(), XtaskError> {
-    let output_path = output.unwrap_or_else(|| root.join("target/prlkb/tominer-cuda.prlkb"));
+    let output_path =
+        output.unwrap_or_else(|| resolve_target_base(root).join("prlkb/tominer-cuda.prlkb"));
     let opts = NvccBuildOptions {
         targets,
         output_path,
@@ -695,5 +713,20 @@ mod tests {
         let err = scan_sources_for_forbidden_patterns(&dir).unwrap_err();
         assert!(matches!(err, XtaskError::ForbiddenPatterns(ref s) if s.contains("exit(71)")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vendor_all_rejects_targets_and_output_flags() {
+        assert!(validate_build_kernels_flags(KernelVendor::All, false, false).is_ok());
+        assert!(matches!(
+            validate_build_kernels_flags(KernelVendor::All, true, false),
+            Err(XtaskError::InvalidVendorAllFlags)
+        ));
+        assert!(matches!(
+            validate_build_kernels_flags(KernelVendor::All, false, true),
+            Err(XtaskError::InvalidVendorAllFlags)
+        ));
+        assert!(validate_build_kernels_flags(KernelVendor::Amd, true, true).is_ok());
+        assert!(validate_build_kernels_flags(KernelVendor::Cuda, true, true).is_ok());
     }
 }

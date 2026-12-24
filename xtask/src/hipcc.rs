@@ -393,11 +393,7 @@ pub fn build_hip_bundle(
     let ver_hash = hex::encode(Sha256::digest(compiler_version.as_bytes()));
     let build_id = format!("rocm-{}-src-{}", &ver_hash[..8], &src_hash[..12]);
 
-    let scratch_dir = if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        PathBuf::from(target_dir).join("prlkb/hsaco-obj")
-    } else {
-        workspace_root.join("target/prlkb/hsaco-obj")
-    };
+    let scratch_dir = crate::release::resolve_target_base(workspace_root).join("prlkb/hsaco-obj");
     fs::create_dir_all(&scratch_dir).map_err(|source| HipBuildError::Io {
         path: scratch_dir.clone(),
         source,

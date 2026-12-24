@@ -65,7 +65,7 @@ case "${PHASE}" in
             exit 1
         fi
         "${PROF_BIN}" -o "${OUT_DIR}/rocprof_trace.csv" -- \
-            timeout 30 "${TOMINER_BIN}" --list-devices --json || true
+            timeout 30 "${TOMINER_BIN}" self-test --challenge --json || true
         ;;
     ncu)
         echo "[Profiler] Running Nsight Compute (ncu) on tominer -> ${OUT_DIR}"

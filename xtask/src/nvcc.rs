@@ -105,6 +105,15 @@ pub enum NvccBuildError {
     #[error("invalid PTX output for '{artifact_id}': {detail}")]
     InvalidPtx { artifact_id: String, detail: String },
 
+    #[error(
+        "CUDA compiler version '{version}' is unsupported for target(s) [{targets}]; CUDA >= {required} is required"
+    )]
+    UnsupportedNvccVersion {
+        version: String,
+        required: &'static str,
+        targets: String,
+    },
+
     #[error("no CUDA matrix targets matched filter: {0}")]
     EmptyTargetFilter(String),
 
@@ -522,6 +531,56 @@ pub fn find_nvcc() -> Result<PathBuf, NvccBuildError> {
     Err(NvccBuildError::CompilerNotFound)
 }
 
+fn parse_nvcc_major_minor(version_line: &str) -> Option<(u32, u32)> {
+    let idx = version_line.find("release ")?;
+    let after = version_line[idx + "release ".len()..].trim_start();
+    let token = after
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()?;
+    let mut parts = token.split('.');
+    let major_str = parts.next()?;
+    let minor_str = parts.next()?;
+    if major_str.is_empty()
+        || minor_str.is_empty()
+        || !major_str.bytes().all(|b| b.is_ascii_digit())
+        || !minor_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((major_str.parse().ok()?, minor_str.parse().ok()?))
+}
+
+fn requires_cuda_12_4(arch: &str) -> bool {
+    matches!(
+        arch,
+        "sm_89" | "sm_90a" | "sm_100a" | "sm_103a" | "sm_120" | "sm_120a"
+    )
+}
+
+fn validate_nvcc_version_for_matrix(
+    version_line: &str,
+    matrix: &[CudaArtifactSpec],
+) -> Result<(), NvccBuildError> {
+    let required_targets: Vec<&str> = matrix
+        .iter()
+        .map(|s| s.arch)
+        .filter(|arch| requires_cuda_12_4(arch))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if required_targets.is_empty() {
+        return Ok(());
+    }
+    match parse_nvcc_major_minor(version_line) {
+        Some(ver) if ver >= (12, 4) => Ok(()),
+        _ => Err(NvccBuildError::UnsupportedNvccVersion {
+            version: version_line.to_string(),
+            required: "12.4",
+            targets: required_targets.join(", "),
+        }),
+    }
+}
+
 fn query_nvcc_version(compiler: &Path) -> Result<String, NvccBuildError> {
     let out = Command::new(compiler)
         .arg("--version")
@@ -584,15 +643,30 @@ pub fn normalize_ptx_for_bundle(artifact_id: &str, raw: &[u8]) -> Result<Vec<u8>
         detail: format!("PTX is not valid UTF-8: {e}"),
     })?;
 
-    let normalized = text.replace("\r\n", "\n");
-    let start = normalized
-        .find(".version ")
-        .ok_or_else(|| NvccBuildError::InvalidPtx {
+    let body = text.trim_end_matches('\0');
+    if body.contains('\0') {
+        return Err(NvccBuildError::InvalidPtx {
             artifact_id: artifact_id.to_string(),
-            detail: "PTX output missing '.version ' directive".to_string(),
-        })?;
+            detail: "PTX output contains interior NUL byte".to_string(),
+        });
+    }
 
-    let trimmed = normalized[start..].trim_end_matches('\0');
+    let normalized = body.replace("\r\n", "\n");
+    let mut start: Option<usize> = None;
+    let mut byte_off = 0usize;
+    for line in normalized.split('\n') {
+        if line.starts_with(".version ") {
+            start = Some(byte_off);
+            break;
+        }
+        byte_off = byte_off.saturating_add(line.len().saturating_add(1));
+    }
+    let start = start.ok_or_else(|| NvccBuildError::InvalidPtx {
+        artifact_id: artifact_id.to_string(),
+        detail: "PTX output missing line-leading '.version ' directive".to_string(),
+    })?;
+
+    let trimmed = &normalized[start..];
     let mut sanitized = String::with_capacity(trimmed.len() + 1);
     for (idx, line) in trimmed.split('\n').enumerate() {
         if idx > 0 {
@@ -916,10 +990,7 @@ pub fn build_cuda_bundle(
         });
     }
 
-    let target_base = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map(|p| if p.is_absolute() { p } else { workspace_root.join(p) })
-        .unwrap_or_else(|| workspace_root.join("target"));
+    let target_base = crate::release::resolve_target_base(workspace_root);
     let scratch_dir = target_base.join("prlkb/cuda-obj");
     fs::create_dir_all(&scratch_dir).map_err(|source| NvccBuildError::Io {
         path: scratch_dir.clone(),
@@ -933,6 +1004,7 @@ pub fn build_cuda_bundle(
     } else {
         let nvcc = find_nvcc()?;
         let nvcc_ver = query_nvcc_version(&nvcc)?;
+        validate_nvcc_version_for_matrix(&nvcc_ver, &matrix)?;
         // Prefer compiling PTX entries with `clang++` NVPTX when available (and not disabled via
         // `--no-clang-ptx` or `TOMINER_CLANG=none`) so `.prlkb` bundles carry exact SM CUBINs from
         // `nvcc` alongside driver-portable PTX (`.version 6.3/7.0/7.8/8.7`) instead of `nvcc 13.5+`
@@ -1269,6 +1341,99 @@ mod tests {
         let text = std::str::from_utf8(&normalized[..normalized.len() - 1]).unwrap();
         let syms = extract_ptx_entry_symbols(text);
         assert!(syms.contains("prl_gemm_ptx_tile"));
+
+        // Comment containing ".version " must be ignored until a line-leading directive.
+        let commented = b"// note: .version 9.9\n.version 8.4\n.target sm_89\n";
+        let norm_commented = normalize_ptx_for_bundle("comment-test", commented).unwrap();
+        assert!(norm_commented.starts_with(b".version 8.4\n"));
+
+        // Only comment containing ".version " must be rejected.
+        let only_comment = b"// fake .version 8.4\n.target sm_89\n";
+        assert!(matches!(
+            normalize_ptx_for_bundle("only-comment", only_comment),
+            Err(NvccBuildError::InvalidPtx { .. })
+        ));
+
+        // Interior NUL bytes must be rejected anywhere before the trailing terminator.
+        for bad_nul in [
+            b".version 8.4\n\0.target sm_89\n".as_slice(),
+            b"// a\0b\n.version 8.4\n".as_slice(),
+        ] {
+            let err = normalize_ptx_for_bundle("nul-test", bad_nul).unwrap_err();
+            assert!(
+                matches!(err, NvccBuildError::InvalidPtx { ref detail, .. } if detail.contains("interior NUL")),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nvcc_version_parsing_and_minimum_guard() {
+        assert_eq!(
+            parse_nvcc_major_minor("Cuda compilation tools, release 12.4, V12.4.131"),
+            Some((12, 4))
+        );
+        assert_eq!(
+            parse_nvcc_major_minor("Cuda compilation tools, release 13.5, V13.5.42"),
+            Some((13, 5))
+        );
+        assert_eq!(
+            parse_nvcc_major_minor("Cuda compilation tools, release 11.8, V11.8.89"),
+            Some((11, 8))
+        );
+        assert_eq!(
+            parse_nvcc_major_minor("Cuda compilation tools, release 12.4.1"),
+            Some((12, 4))
+        );
+        assert_eq!(parse_nvcc_major_minor("nvcc"), None);
+        assert_eq!(parse_nvcc_major_minor("release 12"), None);
+        assert_eq!(parse_nvcc_major_minor("release 12.x"), None);
+
+        let sm89_matrix = build_cuda_matrix(Some(&["sm_89".to_string()]));
+        let sm75_matrix = build_cuda_matrix(Some(&["sm_75".to_string()]));
+        let full_matrix = build_cuda_matrix(None);
+
+        assert!(validate_nvcc_version_for_matrix(
+            "Cuda compilation tools, release 12.4, V12.4.131",
+            &full_matrix
+        )
+        .is_ok());
+        assert!(validate_nvcc_version_for_matrix(
+            "Cuda compilation tools, release 13.5, V13.5.42",
+            &full_matrix
+        )
+        .is_ok());
+        assert!(validate_nvcc_version_for_matrix(
+            "Cuda compilation tools, release 12.3, V12.3.107",
+            &sm75_matrix
+        )
+        .is_ok());
+
+        for bad_ver in [
+            "Cuda compilation tools, release 12.3, V12.3.107",
+            "Cuda compilation tools, release 11.8, V11.8.89",
+            "unparseable-nvcc-version",
+        ] {
+            let err = validate_nvcc_version_for_matrix(bad_ver, &sm89_matrix).unwrap_err();
+            assert!(
+                matches!(err, NvccBuildError::UnsupportedNvccVersion { .. }),
+                "expected UnsupportedNvccVersion for {bad_ver:?}, got {err:?}"
+            );
+        }
+
+        for arch in ["sm_90a", "sm_100a", "sm_103a", "sm_120", "sm_120a"] {
+            let m = build_cuda_matrix(Some(&[arch.to_string()]));
+            assert!(
+                matches!(
+                    validate_nvcc_version_for_matrix(
+                        "Cuda compilation tools, release 12.2, V12.2.140",
+                        &m
+                    ),
+                    Err(NvccBuildError::UnsupportedNvccVersion { .. })
+                ),
+                "expected {arch} to require nvcc >= 12.4"
+            );
+        }
     }
 
     #[test]
