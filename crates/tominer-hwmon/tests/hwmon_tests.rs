@@ -508,13 +508,27 @@ fn tuner_exit_72_crash_recovery_and_toml_generation() {
     })
     .unwrap();
 
-    // PowerVddcSweep trial crashes (simulated exit 72)!
+    // PowerVddcSweep (Power axis) trial crashes (simulated exit 72)!
     let _ = sm.next_action();
     let cp = sm.save_checkpoint().unwrap();
 
     let mut resumed = TuneStateMachine::load_checkpoint(&cp).unwrap();
     resumed.recover_from_fault().unwrap();
     assert_eq!(resumed.blacklisted().len(), 1);
+    assert_eq!(resumed.stage(), TuneStage::PowerVddcSweep);
+
+    // Pivots to independent VDDC axis; if VDDC trial also crashes, transitions to FineSweep.
+    let TuneAction::RunTrial {
+        stage: TuneStage::PowerVddcSweep,
+        candidate: vddc_cand,
+        ..
+    } = resumed.next_action()
+    else {
+        panic!("expected VDDC-axis trial after power-axis fault");
+    };
+    assert_eq!(vddc_cand.vddc_offset_mv, Some(-25));
+    resumed.recover_from_fault().unwrap();
+    assert_eq!(resumed.blacklisted().len(), 2);
     assert_eq!(resumed.stage(), TuneStage::FineSweep);
 
     // Finish FineSweep + SoakVerify -> EmitToml

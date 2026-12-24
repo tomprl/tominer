@@ -470,6 +470,7 @@ mod win_pipe {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_PIPE_BUSY: u32 = 231;
     const ERROR_IO_PENDING: u32 = 997;
     const WAIT_OBJECT_0: u32 = 0;
@@ -602,6 +603,9 @@ mod win_pipe {
                 // SAFETY: `GetLastError` has no preconditions.
                 GetLastError()
             };
+            if err == ERROR_BROKEN_PIPE {
+                return Ok(0);
+            }
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
@@ -618,6 +622,15 @@ mod win_pipe {
                 };
                 if res != 0 && read_bytes > 0 {
                     return Ok(read_bytes as usize);
+                }
+                if res == 0 {
+                    let cancel_err = unsafe {
+                        // SAFETY: `GetLastError` has no preconditions.
+                        GetLastError()
+                    };
+                    if cancel_err == ERROR_BROKEN_PIPE {
+                        return Ok(0);
+                    }
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -637,7 +650,14 @@ mod win_pipe {
                 GetOverlappedResult(self.pipe.raw(), &mut ov, &mut read_bytes, 1)
             };
             if res == 0 {
-                return Err(io::Error::last_os_error());
+                let ov_err = unsafe {
+                    // SAFETY: `GetLastError` has no preconditions.
+                    GetLastError()
+                };
+                if ov_err == ERROR_BROKEN_PIPE {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(ov_err as i32));
             }
             Ok(read_bytes as usize)
         }

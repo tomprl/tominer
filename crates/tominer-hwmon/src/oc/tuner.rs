@@ -617,9 +617,17 @@ impl TuneStateMachine {
                 }
             }
             TuneStage::PowerVddcSweep => {
-                // Coarse boundary found via crash -> switch to fine sweep around last safe point.
-                self.build_fine_queue();
-                self.state.stage = TuneStage::FineSweep;
+                // Coarse boundary found via crash: if power-limit stepping faulted and VDDC
+                // sweeping is available, pivot to the independent VDDC axis around the last safe
+                // power limit before transitioning to FineSweep.
+                if self.state.coarse_axis == CoarseSweepAxis::Power
+                    && self.begin_vddc_coarse_axis()
+                {
+                    // Continue in PowerVddcSweep on the VDDC axis.
+                } else {
+                    self.build_fine_queue();
+                    self.state.stage = TuneStage::FineSweep;
+                }
             }
             TuneStage::FineSweep => {
                 self.state.fine_idx += 1;
@@ -942,13 +950,31 @@ mod tests {
         })
         .unwrap();
 
-        // 4. Next PowerVddcSweep step triggers simulated exit 72 crash -> save checkpoint, reload, recover!
+        // 4. Next PowerVddcSweep (Power axis) step triggers simulated exit 72 crash -> save
+        // checkpoint, reload, recover! Must blacklist crashed power step and pivot to VDDC axis.
         let _crash_trial = sm.next_action();
         let cp_path = sm.save_checkpoint().unwrap();
 
         let mut recovered = TuneStateMachine::load_checkpoint(&cp_path).unwrap();
         recovered.recover_from_fault().unwrap();
         assert_eq!(recovered.blacklisted().len(), 1);
+        assert_eq!(recovered.stage(), TuneStage::PowerVddcSweep);
+
+        // Next trial is now on the independent VDDC axis pinned at the best safe power (285 W).
+        let TuneAction::RunTrial {
+            stage: TuneStage::PowerVddcSweep,
+            candidate: vddc_trial,
+            ..
+        } = recovered.next_action()
+        else {
+            panic!("expected VDDC-axis PowerVddcSweep trial after power-axis fault");
+        };
+        assert_eq!(vddc_trial.power_limit_w, Some(285));
+        assert_eq!(vddc_trial.vddc_offset_mv, Some(-25));
+
+        // Simulated exit 72 crash on VDDC axis blacklists it and transitions to FineSweep!
+        recovered.recover_from_fault().unwrap();
+        assert_eq!(recovered.blacklisted().len(), 2);
         assert_eq!(recovered.stage(), TuneStage::FineSweep);
 
         // Drain FineSweep cleanly

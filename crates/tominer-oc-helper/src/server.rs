@@ -1336,6 +1336,7 @@ mod windows_impl {
     /// Builtin Administrators (`BA`), and Creator/Owner (`OW`).
     const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
 
+    const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_IO_PENDING: u32 = 997;
     const WAIT_OBJECT_0: u32 = 0;
@@ -1604,6 +1605,9 @@ mod windows_impl {
                 // SAFETY: `GetLastError` has no preconditions.
                 GetLastError()
             };
+            if err == ERROR_BROKEN_PIPE {
+                return Ok(0);
+            }
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(err as i32));
             }
@@ -1621,6 +1625,15 @@ mod windows_impl {
                 };
                 if res != 0 && read_bytes > 0 {
                     return Ok(read_bytes as usize);
+                }
+                if res == 0 {
+                    let cancel_err = unsafe {
+                        // SAFETY: `GetLastError` has no preconditions.
+                        GetLastError()
+                    };
+                    if cancel_err == ERROR_BROKEN_PIPE {
+                        return Ok(0);
+                    }
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1641,7 +1654,14 @@ mod windows_impl {
                 GetOverlappedResult(self.pipe.raw(), &mut ov, &mut read_bytes, 1)
             };
             if res == 0 {
-                return Err(io::Error::last_os_error());
+                let ov_err = unsafe {
+                    // SAFETY: `GetLastError` has no preconditions.
+                    GetLastError()
+                };
+                if ov_err == ERROR_BROKEN_PIPE {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(ov_err as i32));
             }
             Ok(read_bytes as usize)
         }
