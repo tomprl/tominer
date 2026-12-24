@@ -49,6 +49,116 @@ pub const DEFAULT_API_PORT: u16 = 4068;
 /// Minimum non-zero `--main-pool-reconnect` duration (`2m` = `120 s`).
 pub const MIN_MAIN_POOL_RECONNECT_SECS: u64 = 120;
 
+/// Unified per-GPU OC/thermal/fan validation bounds shared across CLI/env, `[[gpu]]` TOML,
+/// `config.overlay.json`, and HTTP `/control/oc`.
+pub const GPU_CORE_OFFSET_MIN_MHZ: i32 = -4000;
+pub const GPU_CORE_OFFSET_MAX_MHZ: i32 = 4000;
+pub const GPU_LCORE_MAX_MHZ: u32 = 20_000;
+pub const GPU_MEM_OFFSET_MIN_MHZ: i32 = -30_000;
+pub const GPU_MEM_OFFSET_MAX_MHZ: i32 = 30_000;
+pub const GPU_LMEM_MAX_MHZ: u32 = 30_000;
+pub const GPU_VDDC_OFFSET_MIN_MV: i32 = -500;
+pub const GPU_VDDC_OFFSET_MAX_MV: i32 = 0;
+pub const GPU_FAN_PCT_MAX: u8 = 100;
+pub const GPU_FAN_TARGET_MIN_C: u8 = 30;
+pub const GPU_FAN_TARGET_MAX_C: u8 = 95;
+pub const GPU_TEMP_STOP_MIN_C: u8 = 40;
+pub const GPU_TEMP_STOP_MAX_C: u8 = 110;
+pub const GPU_TEMP_START_MIN_C: u8 = 20;
+pub const GPU_TEMP_START_MAX_C: u8 = 109;
+
+/// Validates field ranges of a single [`OverlayGpuOc`] entry loaded from `config.overlay.json`.
+pub fn validate_overlay_gpu_oc(key: &str, oc: &OverlayGpuOc) -> Result<(), ConfigError> {
+    let err = |detail: String| ConfigError::OverlayParse {
+        path: PathBuf::from(OVERLAY_FILENAME),
+        detail: format!("overlay.oc[{key}]: {detail}"),
+    };
+    if let Some(core) = oc.core {
+        if !(GPU_CORE_OFFSET_MIN_MHZ..=GPU_CORE_OFFSET_MAX_MHZ).contains(&core) {
+            return Err(err(format!(
+                "core offset {core} MHz out of range ({GPU_CORE_OFFSET_MIN_MHZ}..={GPU_CORE_OFFSET_MAX_MHZ})"
+            )));
+        }
+    }
+    if let Some(lcore) = oc.lcore {
+        if lcore > GPU_LCORE_MAX_MHZ {
+            return Err(err(format!(
+                "locked core clock {lcore} MHz out of range (0..={GPU_LCORE_MAX_MHZ})"
+            )));
+        }
+    }
+    if let Some(mem) = oc.mem {
+        if !(GPU_MEM_OFFSET_MIN_MHZ..=GPU_MEM_OFFSET_MAX_MHZ).contains(&mem) {
+            return Err(err(format!(
+                "memory offset {mem} MHz out of range ({GPU_MEM_OFFSET_MIN_MHZ}..={GPU_MEM_OFFSET_MAX_MHZ})"
+            )));
+        }
+    }
+    if let Some(lmem) = oc.lmem {
+        if lmem > GPU_LMEM_MAX_MHZ {
+            return Err(err(format!(
+                "locked memory clock {lmem} MHz out of range (0..={GPU_LMEM_MAX_MHZ})"
+            )));
+        }
+    }
+    if let Some(vddc) = oc.vddc_offset {
+        if !(GPU_VDDC_OFFSET_MIN_MV..=GPU_VDDC_OFFSET_MAX_MV).contains(&vddc) {
+            return Err(err(format!(
+                "vddc_offset {vddc} mV out of range ({GPU_VDDC_OFFSET_MIN_MV}..={GPU_VDDC_OFFSET_MAX_MV})"
+            )));
+        }
+    }
+    if let Some(ref power) = oc.power {
+        PowerLimit::parse(power).map_err(|e| err(e.to_string()))?;
+    }
+    if let Some(ref fan) = oc.fan {
+        match fan {
+            OverlayFanSetting::Fixed(pct) => {
+                if *pct > GPU_FAN_PCT_MAX {
+                    return Err(err(format!(
+                        "fan duty {pct}% out of range (0..={GPU_FAN_PCT_MAX})"
+                    )));
+                }
+            }
+            OverlayFanSetting::Auto {
+                target_c,
+                min_pct,
+                max_pct,
+            } => {
+                if let Some(t) = target_c {
+                    if !(GPU_FAN_TARGET_MIN_C..=GPU_FAN_TARGET_MAX_C).contains(t) {
+                        return Err(err(format!(
+                            "fan target_c {t}°C out of range ({GPU_FAN_TARGET_MIN_C}..={GPU_FAN_TARGET_MAX_C})"
+                        )));
+                    }
+                }
+                if let Some(min) = min_pct {
+                    if *min > GPU_FAN_PCT_MAX {
+                        return Err(err(format!(
+                            "fan min_pct {min}% out of range (0..={GPU_FAN_PCT_MAX})"
+                        )));
+                    }
+                }
+                if let Some(max) = max_pct {
+                    if *max > GPU_FAN_PCT_MAX {
+                        return Err(err(format!(
+                            "fan max_pct {max}% out of range (0..={GPU_FAN_PCT_MAX})"
+                        )));
+                    }
+                }
+                let effective_min = min_pct.unwrap_or(30);
+                let effective_max = max_pct.unwrap_or(GPU_FAN_PCT_MAX);
+                if effective_min >= effective_max {
+                    return Err(err(format!(
+                        "fan min_pct ({effective_min}%) must be strictly less than max_pct ({effective_max}%)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Two-tier configuration error distinguishing Tier 1 (`exit 2`) from Tier 2 (`exit 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigError {
@@ -618,7 +728,7 @@ impl ApiControlFlags {
                 "pool" => flags.pool = true,
                 "config" => flags.config = true,
                 "oc" => flags.oc = true,
-                "all" => return Ok(Self::all()),
+                "all" => flags = Self::all(),
                 _ => {
                     return Err(ConfigError::SyntaxOrRange {
                         field: "api_control".to_string(),
@@ -1224,7 +1334,12 @@ pub fn resolve_config_with_ext(
     };
 
     let active_overlay_oc = match overlay.and_then(|o| o.oc.as_ref()) {
-        Some(oc_map) if api_control.oc => Some(oc_map.clone()),
+        Some(oc_map) if api_control.oc => {
+            for (key, entry) in oc_map {
+                validate_overlay_gpu_oc(key, entry)?;
+            }
+            Some(oc_map.clone())
+        }
         Some(_) => {
             tracing::warn!(
                 "ignoring config.overlay.json 'oc' section because --api-control does not enable 'oc'"
@@ -1552,24 +1667,41 @@ pub fn resolve_config_with_ext(
     let remote_proxy_dns = proxy
         .as_ref()
         .is_some_and(|p| p.dns_mode == ProxyDnsMode::Remote);
-    if dns_over_https == DnsOverHttpsMode::Strict && !remote_proxy_dns {
-        for url in &doh_urls {
-            if !https_url_host_is_ip_literal(url) {
+    if dns_over_https == DnsOverHttpsMode::Strict {
+        if let Some(ref p) = proxy {
+            if is_single_label_or_local_host(&p.host) {
                 return Err(ConfigError::Semantic {
                     detail: format!(
-                        "--dns-over-https strict requires IP-literal --doh-url endpoints (rejected '{url}')"
+                        "--dns-over-https strict refuses single-label or local proxy host '{}' (use an IP literal proxy or public hostname)",
+                        p.host
                     ),
                 });
             }
         }
-        for pool in &pools {
-            if pool.is_single_label_or_local() {
-                return Err(ConfigError::Semantic {
-                    detail: format!(
-                        "--dns-over-https strict refuses single-label or local pool host '{}' (use an IP literal or --proxy-dns remote)",
-                        pool.host
-                    ),
-                });
+        let proxy_needs_doh = proxy
+            .as_ref()
+            .is_some_and(|p| p.host.parse::<IpAddr>().is_err());
+        if !remote_proxy_dns || proxy_needs_doh {
+            for url in &doh_urls {
+                if !https_url_host_is_ip_literal(url) {
+                    return Err(ConfigError::Semantic {
+                        detail: format!(
+                            "--dns-over-https strict requires IP-literal --doh-url endpoints (rejected '{url}')"
+                        ),
+                    });
+                }
+            }
+        }
+        if !remote_proxy_dns {
+            for pool in &pools {
+                if pool.is_single_label_or_local() {
+                    return Err(ConfigError::Semantic {
+                        detail: format!(
+                            "--dns-over-https strict refuses single-label or local pool host '{}' (use an IP literal or --proxy-dns remote)",
+                            pool.host
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1767,12 +1899,15 @@ pub fn resolve_config_with_ext(
     prov.set("logging.no_color", src);
 
     // 6. Per-GPU OC, fan, thermal, and schedule settings.
+    let gpu_core_src = source_cli_or_env(cli.gpu_core.as_deref(), env.gpu_core.as_deref());
     let gpu_core = parse_opt_per_gpu(
         "gpu_core",
         cli.gpu_core.as_deref().or(env.gpu_core.as_deref()),
-        |s| parse_i32_range("gpu_core", s, -4000, 4000),
+        |s| parse_i32_range("gpu_core", s, GPU_CORE_OFFSET_MIN_MHZ, GPU_CORE_OFFSET_MAX_MHZ),
     )?;
-    let (gpu_core_delay_secs, _) = pick4_default(
+    prov.set("gpu_core", gpu_core_src);
+
+    let (gpu_core_delay_secs, gpu_core_delay_src) = pick4_default(
         cli.gpu_core_delay_secs,
         None,
         toml_cfg.and_then(|t| t.tuning.gpu_core_delay_secs),
@@ -1785,75 +1920,118 @@ pub fn resolve_config_with_ext(
             detail: format!("{gpu_core_delay_secs}s exceeds max 300s"),
         });
     }
+    prov.set("gpu_core_delay_secs", gpu_core_delay_src);
 
+    let gpu_lcore_src = source_cli_or_env(cli.gpu_lcore.as_deref(), env.gpu_lcore.as_deref());
     let gpu_lcore = parse_opt_per_gpu(
         "gpu_lcore",
         cli.gpu_lcore.as_deref().or(env.gpu_lcore.as_deref()),
-        |s| parse_u32_range("gpu_lcore", s, 0, 20_000),
+        |s| parse_u32_range("gpu_lcore", s, 0, GPU_LCORE_MAX_MHZ),
     )?;
+    prov.set("gpu_lcore", gpu_lcore_src);
+
+    let gpu_mem_src = source_cli_or_env(cli.gpu_mem.as_deref(), env.gpu_mem.as_deref());
     let gpu_mem = parse_opt_per_gpu(
         "gpu_mem",
         cli.gpu_mem.as_deref().or(env.gpu_mem.as_deref()),
-        |s| parse_i32_range("gpu_mem", s, -30_000, 30_000),
+        |s| parse_i32_range("gpu_mem", s, GPU_MEM_OFFSET_MIN_MHZ, GPU_MEM_OFFSET_MAX_MHZ),
     )?;
+    prov.set("gpu_mem", gpu_mem_src);
+
+    let gpu_lmem_src = source_cli_or_env(cli.gpu_lmem.as_deref(), env.gpu_lmem.as_deref());
     let gpu_lmem = parse_opt_per_gpu(
         "gpu_lmem",
         cli.gpu_lmem.as_deref().or(env.gpu_lmem.as_deref()),
-        |s| parse_u32_range("gpu_lmem", s, 0, 30_000),
+        |s| parse_u32_range("gpu_lmem", s, 0, GPU_LMEM_MAX_MHZ),
     )?;
+    prov.set("gpu_lmem", gpu_lmem_src);
+
+    let gpu_power_src = source_cli_or_env(cli.gpu_power.as_deref(), env.gpu_power.as_deref());
     let gpu_power = parse_opt_per_gpu(
         "gpu_power",
         cli.gpu_power.as_deref().or(env.gpu_power.as_deref()),
         PowerLimit::parse,
     )?;
+    prov.set("gpu_power", gpu_power_src);
+
+    let gpu_vddc_src = source_cli_or_env(
+        cli.gpu_vddc_offset.as_deref(),
+        env.gpu_vddc_offset.as_deref(),
+    );
     let gpu_vddc_offset = parse_opt_per_gpu(
         "gpu_vddc_offset",
         cli.gpu_vddc_offset
             .as_deref()
             .or(env.gpu_vddc_offset.as_deref()),
-        |s| parse_i32_range("gpu_vddc_offset", s, -500, 0),
+        |s| parse_i32_range("gpu_vddc_offset", s, GPU_VDDC_OFFSET_MIN_MV, GPU_VDDC_OFFSET_MAX_MV),
     )?;
+    prov.set("gpu_vddc_offset", gpu_vddc_src);
+
+    let gpu_fan_src = source_cli_or_env(cli.gpu_fan.as_deref(), env.gpu_fan.as_deref());
     let gpu_fan = parse_opt_per_gpu(
         "gpu_fan",
         cli.gpu_fan.as_deref().or(env.gpu_fan.as_deref()),
-        |s| parse_u8_range("gpu_fan", s, 0, 100),
+        |s| parse_u8_range("gpu_fan", s, 0, GPU_FAN_PCT_MAX),
     )?;
+    prov.set("gpu_fan", gpu_fan_src);
+
+    let gpu_fan_target_src = source_cli_or_env(
+        cli.gpu_fan_target.as_deref(),
+        env.gpu_fan_target.as_deref(),
+    );
     let gpu_fan_target = parse_opt_per_gpu(
         "gpu_fan_target",
         cli.gpu_fan_target
             .as_deref()
             .or(env.gpu_fan_target.as_deref()),
-        |s| parse_u8_range("gpu_fan_target", s, 0, 120),
+        |s| parse_u8_range("gpu_fan_target", s, GPU_FAN_TARGET_MIN_C, GPU_FAN_TARGET_MAX_C),
     )?;
+    prov.set("gpu_fan_target", gpu_fan_target_src);
 
+    let gpu_fan_min_src =
+        source_cli_or_env(cli.gpu_fan_min.as_deref(), env.gpu_fan_min.as_deref());
     let gpu_fan_min = match cli.gpu_fan_min.as_deref().or(env.gpu_fan_min.as_deref()) {
         Some(raw) => PerGpuSetting::parse_list("gpu_fan_min", raw, |s| {
-            parse_u8_range("gpu_fan_min", s, 0, 100)
+            parse_u8_range("gpu_fan_min", s, 0, GPU_FAN_PCT_MAX)
         })?,
         None => PerGpuSetting::Scalar(30),
     };
+    prov.set("gpu_fan_min", gpu_fan_min_src);
+
+    let gpu_fan_max_src =
+        source_cli_or_env(cli.gpu_fan_max.as_deref(), env.gpu_fan_max.as_deref());
     let gpu_fan_max = match cli.gpu_fan_max.as_deref().or(env.gpu_fan_max.as_deref()) {
         Some(raw) => PerGpuSetting::parse_list("gpu_fan_max", raw, |s| {
-            parse_u8_range("gpu_fan_max", s, 0, 100)
+            parse_u8_range("gpu_fan_max", s, 0, GPU_FAN_PCT_MAX)
         })?,
-        None => PerGpuSetting::Scalar(100),
+        None => PerGpuSetting::Scalar(GPU_FAN_PCT_MAX),
     };
+    prov.set("gpu_fan_max", gpu_fan_max_src);
     validate_pair_lt("gpu_fan_min", "gpu_fan_max", &gpu_fan_min, &gpu_fan_max)?;
 
+    let gpu_temp_stop_src =
+        source_cli_or_env(cli.gpu_temp_stop.as_deref(), env.gpu_temp_stop.as_deref());
     let gpu_temp_stop = parse_opt_per_gpu(
         "gpu_temp_stop",
         cli.gpu_temp_stop
             .as_deref()
             .or(env.gpu_temp_stop.as_deref()),
-        |s| parse_u8_range("gpu_temp_stop", s, 30, 120),
+        |s| parse_u8_range("gpu_temp_stop", s, GPU_TEMP_STOP_MIN_C, GPU_TEMP_STOP_MAX_C),
     )?;
+    prov.set("gpu_temp_stop", gpu_temp_stop_src);
+
+    let gpu_temp_start_src = source_cli_or_env(
+        cli.gpu_temp_start.as_deref(),
+        env.gpu_temp_start.as_deref(),
+    );
     let gpu_temp_start_explicit = parse_opt_per_gpu(
         "gpu_temp_start",
         cli.gpu_temp_start
             .as_deref()
             .or(env.gpu_temp_start.as_deref()),
-        |s| parse_u8_range("gpu_temp_start", s, 20, 120),
+        |s| parse_u8_range("gpu_temp_start", s, GPU_TEMP_START_MIN_C, GPU_TEMP_START_MAX_C),
     )?;
+    prov.set("gpu_temp_start", gpu_temp_start_src);
     let gpu_temp_start = match (&gpu_temp_stop, gpu_temp_start_explicit) {
         (Some(stop), Some(start)) => {
             validate_pair_lt("gpu_temp_start", "gpu_temp_stop", &start, stop)?;
@@ -1890,42 +2068,48 @@ pub fn resolve_config_with_ext(
                 None => None,
             };
             if let Some(lcore) = g.lcore_mhz {
-                if lcore > 20_000 {
+                if lcore > GPU_LCORE_MAX_MHZ {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].lcore_mhz"),
-                        detail: format!("{lcore} out of range (0..=20000)"),
+                        detail: format!("{lcore} out of range (0..={GPU_LCORE_MAX_MHZ})"),
                     });
                 }
             }
             if let Some(lmem) = g.lmem_mhz {
-                if lmem > 30_000 {
+                if lmem > GPU_LMEM_MAX_MHZ {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].lmem_mhz"),
-                        detail: format!("{lmem} out of range (0..=30000)"),
+                        detail: format!("{lmem} out of range (0..={GPU_LMEM_MAX_MHZ})"),
                     });
                 }
             }
             if let Some(core) = g.core_offset_mhz {
-                if !(-4000..=4000).contains(&core) {
+                if !(GPU_CORE_OFFSET_MIN_MHZ..=GPU_CORE_OFFSET_MAX_MHZ).contains(&core) {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].core_offset_mhz"),
-                        detail: format!("{core} out of range (-4000..=4000)"),
+                        detail: format!(
+                            "{core} out of range ({GPU_CORE_OFFSET_MIN_MHZ}..={GPU_CORE_OFFSET_MAX_MHZ})"
+                        ),
                     });
                 }
             }
             if let Some(mem) = g.mem_offset_mhz {
-                if !(-30_000..=30_000).contains(&mem) {
+                if !(GPU_MEM_OFFSET_MIN_MHZ..=GPU_MEM_OFFSET_MAX_MHZ).contains(&mem) {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].mem_offset_mhz"),
-                        detail: format!("{mem} out of range (-30000..=30000)"),
+                        detail: format!(
+                            "{mem} out of range ({GPU_MEM_OFFSET_MIN_MHZ}..={GPU_MEM_OFFSET_MAX_MHZ})"
+                        ),
                     });
                 }
             }
             if let Some(vddc) = g.vddc_offset_mv {
-                if !(-500..=0).contains(&vddc) {
+                if !(GPU_VDDC_OFFSET_MIN_MV..=GPU_VDDC_OFFSET_MAX_MV).contains(&vddc) {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].vddc_offset_mv"),
-                        detail: format!("{vddc} out of range (-500..=0)"),
+                        detail: format!(
+                            "{vddc} out of range ({GPU_VDDC_OFFSET_MIN_MV}..={GPU_VDDC_OFFSET_MAX_MV})"
+                        ),
                     });
                 }
             }
@@ -1940,34 +2124,36 @@ pub fn resolve_config_with_ext(
                 None => None,
             };
             if let Some(fan) = g.fan_pct {
-                if fan > 100 {
+                if fan > GPU_FAN_PCT_MAX {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].fan_pct"),
-                        detail: format!("{fan} out of range (0..=100)"),
+                        detail: format!("{fan} out of range (0..={GPU_FAN_PCT_MAX})"),
                     });
                 }
             }
             if let Some(target_c) = g.fan_target_c {
-                if !(30..=95).contains(&target_c) {
+                if !(GPU_FAN_TARGET_MIN_C..=GPU_FAN_TARGET_MAX_C).contains(&target_c) {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].fan_target_c"),
-                        detail: format!("{target_c} out of range (30..=95)"),
+                        detail: format!(
+                            "{target_c} out of range ({GPU_FAN_TARGET_MIN_C}..={GPU_FAN_TARGET_MAX_C})"
+                        ),
                     });
                 }
             }
             if let Some(fmin) = g.fan_min_pct {
-                if fmin > 100 {
+                if fmin > GPU_FAN_PCT_MAX {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].fan_min_pct"),
-                        detail: format!("{fmin} out of range (0..=100)"),
+                        detail: format!("{fmin} out of range (0..={GPU_FAN_PCT_MAX})"),
                     });
                 }
             }
             if let Some(fmax) = g.fan_max_pct {
-                if fmax > 100 {
+                if fmax > GPU_FAN_PCT_MAX {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].fan_max_pct"),
-                        detail: format!("{fmax} out of range (0..=100)"),
+                        detail: format!("{fmax} out of range (0..={GPU_FAN_PCT_MAX})"),
                     });
                 }
             }
@@ -1981,18 +2167,22 @@ pub fn resolve_config_with_ext(
                 }
             }
             if let Some(tstop) = g.temp_stop_c {
-                if !(40..=110).contains(&tstop) {
+                if !(GPU_TEMP_STOP_MIN_C..=GPU_TEMP_STOP_MAX_C).contains(&tstop) {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].temp_stop_c"),
-                        detail: format!("{tstop} out of range (40..=110)"),
+                        detail: format!(
+                            "{tstop} out of range ({GPU_TEMP_STOP_MIN_C}..={GPU_TEMP_STOP_MAX_C})"
+                        ),
                     });
                 }
             }
             if let Some(tstart) = g.temp_start_c {
-                if !(20..=109).contains(&tstart) {
+                if !(GPU_TEMP_START_MIN_C..=GPU_TEMP_START_MAX_C).contains(&tstart) {
                     return Err(ConfigError::SyntaxOrRange {
                         field: format!("gpu[{i}].temp_start_c"),
-                        detail: format!("{tstart} out of range (20..=109)"),
+                        detail: format!(
+                            "{tstart} out of range ({GPU_TEMP_START_MIN_C}..={GPU_TEMP_START_MAX_C})"
+                        ),
                     });
                 }
             }
@@ -2086,6 +2276,7 @@ pub fn resolve_config_with_ext(
         false,
     );
 
+    let schedule_src = source_cli_or_env(cli.schedule.as_deref(), env.schedule.as_deref());
     let schedule = match cli.schedule.as_deref().or(env.schedule.as_deref()) {
         Some(raw) => PerGpuSetting::parse_list("schedule", raw, |s| {
             GpuSchedule::parse(s).map_err(|e| ConfigError::SyntaxOrRange {
@@ -2095,6 +2286,7 @@ pub fn resolve_config_with_ext(
         })?,
         None => PerGpuSetting::Scalar(GpuSchedule::always_active()),
     };
+    prov.set("schedule", schedule_src);
 
     // OC & tune knobs
     let (oc_profile, _) = pick4(
@@ -2329,6 +2521,16 @@ pub fn resolve_config_with_ext(
         active_overlay_oc,
         gpu_overrides,
     })
+}
+
+fn source_cli_or_env<T>(cli: Option<T>, env: Option<T>) -> ConfigSource {
+    if cli.is_some() {
+        ConfigSource::Cli
+    } else if env.is_some() {
+        ConfigSource::Env
+    } else {
+        ConfigSource::Default
+    }
 }
 
 fn pick4<T>(
@@ -3065,5 +3267,242 @@ mod tests {
             let err = PerPoolProofEncoding::parse(bad).unwrap_err();
             assert_eq!(err.exit_code(), EXIT_CLI_ERROR, "bad input: {bad:?}");
         }
+    }
+
+    #[test]
+    fn strict_doh_proxy_hostname_validation() {
+        let env = EnvConfig::default();
+
+        // Single-label and local proxy hosts are rejected under strict DoH regardless of proxy_dns mode.
+        for bad_proxy in [
+            "socks5://myproxy:1080",
+            "socks5://localhost:1080",
+            "socks5://proxy.local:1080",
+            "socks5://proxy.internal:1080",
+            "socks5://proxy.lan:1080",
+            "socks5://proxy.localhost:1080",
+        ] {
+            for mode in ["remote", "local"] {
+                let mut c = base_cli();
+                c.dns_over_https = Some("strict".into());
+                c.proxy = Some(bad_proxy.into());
+                c.proxy_dns = Some(mode.into());
+                let err = resolve_config(&c, None, None, &env).unwrap_err();
+                assert_eq!(
+                    err.exit_code(),
+                    EXIT_ERROR,
+                    "expected strict DoH rejection for {bad_proxy} (proxy_dns={mode}), got {err:?}"
+                );
+            }
+        }
+
+        // Public hostname proxy is permitted under strict DoH when DoH URLs are IP literals.
+        for mode in ["remote", "local"] {
+            let mut c = base_cli();
+            c.dns_over_https = Some("strict".into());
+            c.proxy = Some("socks5://proxy.example.com:1080".into());
+            c.proxy_dns = Some(mode.into());
+            assert!(
+                resolve_config(&c, None, None, &env).is_ok(),
+                "public proxy hostname should be allowed under strict DoH (proxy_dns={mode})"
+            );
+        }
+
+        // Public hostname proxy with non-IP DoH URL is rejected under strict DoH.
+        let mut c = base_cli();
+        c.dns_over_https = Some("strict".into());
+        c.proxy = Some("socks5://proxy.example.com:1080".into());
+        c.proxy_dns = Some("remote".into());
+        c.doh_urls = Some(vec!["https://dns.google/resolve".into()]);
+        assert_eq!(
+            resolve_config(&c, None, None, &env).unwrap_err().exit_code(),
+            EXIT_ERROR
+        );
+
+        // IP-literal proxies (IPv4 and IPv6) are permitted under strict DoH.
+        for ok_proxy in ["socks5://127.0.0.1:1080", "socks5://[::1]:1080", "socks5://198.51.100.5:1080"] {
+            let mut c = base_cli();
+            c.dns_over_https = Some("strict".into());
+            c.proxy = Some(ok_proxy.into());
+            c.proxy_dns = Some("remote".into());
+            assert!(
+                resolve_config(&c, None, None, &env).is_ok(),
+                "IP-literal proxy {ok_proxy} should be allowed under strict DoH"
+            );
+        }
+    }
+
+    #[test]
+    fn per_gpu_provenance_and_overlay_oc_validation() {
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert("TOMINER_GPU_MEM".into(), "-500".into());
+        env_map.insert("TOMINER_GPU_FAN_TARGET".into(), "65".into());
+        env_map.insert("TOMINER_GPU_TEMP_STOP".into(), "85".into());
+        env_map.insert("TOMINER_SCHEDULE".into(), "08:00-20:00".into());
+        let env = EnvConfig::from_env_map(&env_map).unwrap();
+
+        let mut c = base_cli();
+        c.gpu_core = Some("100".into());
+        c.gpu_lcore = Some("1800".into());
+        c.gpu_lmem = Some("405".into());
+        c.gpu_power = Some("200W".into());
+        c.gpu_vddc_offset = Some("-50".into());
+        c.gpu_fan = Some("60".into());
+        c.gpu_fan_min = Some("35".into());
+        c.gpu_fan_max = Some("95".into());
+
+        let resolved = resolve_config(&c, None, None, &env).unwrap();
+        assert_eq!(resolved.provenance.get("gpu_core"), Some(ConfigSource::Cli));
+        assert_eq!(resolved.provenance.get("gpu_lcore"), Some(ConfigSource::Cli));
+        assert_eq!(resolved.provenance.get("gpu_mem"), Some(ConfigSource::Env));
+        assert_eq!(resolved.provenance.get("gpu_lmem"), Some(ConfigSource::Cli));
+        assert_eq!(resolved.provenance.get("gpu_power"), Some(ConfigSource::Cli));
+        assert_eq!(
+            resolved.provenance.get("gpu_vddc_offset"),
+            Some(ConfigSource::Cli)
+        );
+        assert_eq!(resolved.provenance.get("gpu_fan"), Some(ConfigSource::Cli));
+        assert_eq!(
+            resolved.provenance.get("gpu_fan_target"),
+            Some(ConfigSource::Env)
+        );
+        assert_eq!(
+            resolved.provenance.get("gpu_fan_min"),
+            Some(ConfigSource::Cli)
+        );
+        assert_eq!(
+            resolved.provenance.get("gpu_fan_max"),
+            Some(ConfigSource::Cli)
+        );
+        assert_eq!(
+            resolved.provenance.get("gpu_temp_stop"),
+            Some(ConfigSource::Env)
+        );
+        assert_eq!(
+            resolved.provenance.get("gpu_temp_start"),
+            Some(ConfigSource::Default)
+        );
+        assert_eq!(resolved.provenance.get("schedule"), Some(ConfigSource::Env));
+
+        // Out-of-range active_overlay_oc entries are rejected when api_control.oc is enabled.
+        let bad_entries = [
+            OverlayGpuOc {
+                core: Some(5000),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                lcore: Some(25_000),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                mem: Some(-35_000),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                lmem: Some(35_000),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                vddc_offset: Some(10),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                power: Some("2000W".into()),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                fan: Some(OverlayFanSetting::Fixed(101)),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                fan: Some(OverlayFanSetting::Auto {
+                    target_c: Some(25),
+                    min_pct: None,
+                    max_pct: None,
+                }),
+                ..Default::default()
+            },
+            OverlayGpuOc {
+                fan: Some(OverlayFanSetting::Auto {
+                    target_c: Some(65),
+                    min_pct: Some(80),
+                    max_pct: Some(70),
+                }),
+                ..Default::default()
+            },
+        ];
+        for bad in bad_entries {
+            let mut oc_map = std::collections::BTreeMap::new();
+            oc_map.insert("0000:01:00.0".to_string(), bad.clone());
+            let overlay = ConfigOverlay::new("test", None, Some(oc_map));
+            let mut cli_oc = base_cli();
+            cli_oc.api_key = Some("secret".into());
+            cli_oc.api_control = Some("oc".into());
+            let err = resolve_config(&cli_oc, Some(&overlay), None, &EnvConfig::default())
+                .unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                EXIT_ERROR,
+                "expected OverlayParse error for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_cli_thermal_and_fan_bounds_match_toml() {
+        let env = EnvConfig::default();
+        for (field, val) in [
+            ("fan_target", "29"),
+            ("fan_target", "96"),
+            ("temp_stop", "39"),
+            ("temp_stop", "111"),
+            ("temp_start", "19"),
+            ("temp_start", "110"),
+        ] {
+            let mut c = base_cli();
+            match field {
+                "fan_target" => c.gpu_fan_target = Some(val.into()),
+                "temp_stop" => c.gpu_temp_stop = Some(val.into()),
+                "temp_start" => c.gpu_temp_start = Some(val.into()),
+                _ => unreachable!(),
+            }
+            let err = resolve_config(&c, None, None, &env).unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                EXIT_CLI_ERROR,
+                "expected Tier 1 error for {field}={val}, got {err:?}"
+            );
+        }
+
+        // Boundary values succeed.
+        let mut ok = base_cli();
+        ok.gpu_fan_target = Some("30".into());
+        ok.gpu_temp_stop = Some("110".into());
+        ok.gpu_temp_start = Some("109".into());
+        assert!(resolve_config(&ok, None, None, &env).is_ok());
+
+        let mut ok2 = base_cli();
+        ok2.gpu_fan_target = Some("95".into());
+        ok2.gpu_temp_stop = Some("40".into());
+        ok2.gpu_temp_start = Some("20".into());
+        assert!(resolve_config(&ok2, None, None, &env).is_ok());
+    }
+
+    #[test]
+    fn api_control_parse_list_validates_all_tokens_after_all() {
+        assert_eq!(
+            ApiControlFlags::parse_list("all").unwrap(),
+            ApiControlFlags::all()
+        );
+        assert_eq!(
+            ApiControlFlags::parse_list("pause,all").unwrap(),
+            ApiControlFlags::all()
+        );
+        assert_eq!(
+            ApiControlFlags::parse_list("all,oc").unwrap(),
+            ApiControlFlags::all()
+        );
+        assert!(ApiControlFlags::parse_list("all,bogus").is_err());
+        assert!(ApiControlFlags::parse_list("bogus,all").is_err());
     }
 }

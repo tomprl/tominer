@@ -196,12 +196,31 @@ impl RotatingFileWriter {
                 let src = archive_path(&self.path, idx);
                 let dst = archive_path(&self.path, idx + 1);
                 if src.exists() {
-                    let _ = fs::rename(&src, &dst);
+                    if let Err(err) = fs::rename(&src, &dst) {
+                        // Do not abort shifting before attempting to preserve the active file,
+                        // unless the rename error prevents rotating `.1` away below.
+                        let _ = err;
+                    }
                 }
             }
             let first = archive_path(&self.path, 1);
             if self.path.exists() {
-                let _ = fs::rename(&self.path, &first);
+                if let Err(rename_err) = fs::rename(&self.path, &first) {
+                    // Never truncate the active log file when rotation rename fails; restore it
+                    // in append mode and propagate the error to the caller.
+                    if let Ok(reopened) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.path)
+                    {
+                        self.current_bytes = reopened
+                            .metadata()
+                            .map(|m| m.len())
+                            .unwrap_or(self.current_bytes);
+                        self.file = Some(reopened);
+                    }
+                    return Err(rename_err);
+                }
             }
         }
 
@@ -451,6 +470,41 @@ mod tests {
         shared.inner.lock().unwrap().file = None;
         g.write_all(b"reopened").unwrap();
         g.flush().unwrap();
+        assert!(shared.inner.lock().unwrap().file.is_some());
+    }
+
+    #[test]
+    fn rotating_file_writer_preserves_active_log_when_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tominer.log");
+        // Make `.1` a non-empty directory so `fs::rename(path, path.1)` fails deterministically.
+        let blocking_dir = dir.path().join("tominer.log.1");
+        fs::create_dir(&blocking_dir).unwrap();
+        fs::write(blocking_dir.join("keep"), b"x").unwrap();
+
+        let mut writer = RotatingFileWriter::open(
+            path.clone(),
+            false,
+            0,
+            1,
+            LogRotation::Size,
+            TimezoneOffset::UTC,
+        )
+        .unwrap();
+        writer.max_bytes = 8;
+
+        let shared = SharedRotatingFileWriter::new(writer);
+        let mut g = shared.make_writer();
+        g.write_all(b"12345678").unwrap();
+        g.flush().unwrap();
+
+        let err = g.write_all(b"overflow!").unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "12345678",
+            "active log file must NOT be truncated when rotation rename fails"
+        );
         assert!(shared.inner.lock().unwrap().file.is_some());
     }
 }

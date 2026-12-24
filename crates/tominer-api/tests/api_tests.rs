@@ -1741,3 +1741,336 @@ async fn control_oc_live_callbacks_seed_map_and_only_persist_after_hardware_succ
 
     let _ = shutdown_tx.send(());
 }
+
+#[tokio::test]
+async fn delete_overlay_enforces_config_vs_oc_capability_scopes() {
+    let seeded_cfg = OverlayConfigSection {
+        pools: Some(vec!["stratum+tcp://seed.example.invalid:3333".into()]),
+        user: Some("prl1qseed".into()),
+        worker: None,
+        password: None,
+    };
+    let mut seeded_oc = BTreeMap::new();
+    seeded_oc.insert(
+        "0000:01:00.0".to_string(),
+        OverlayGpuOc {
+            core: Some(100),
+            ..Default::default()
+        },
+    );
+
+    // 1. config-only token: cannot delete ?part=oc (404) or full overlay with oc section (403),
+    //    but CAN delete ?part=config (202) while preserving oc.
+    let (srv_cfg, reload_cfg) =
+        spawn_test_server(RuntimeStage::Mining, Some("k"), Some("config"), None, false, 0, None)
+            .await;
+    write_overlay_atomic(
+        &srv_cfg.state.state_dir,
+        &ConfigOverlay::new("test", Some(seeded_cfg.clone()), Some(seeded_oc.clone())),
+    )
+    .unwrap();
+
+    let (status, _, _) = send_request(
+        srv_cfg.addr,
+        Method::DELETE,
+        "/config/overlay?part=oc",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send_request(
+        srv_cfg.addr,
+        Method::DELETE,
+        "/config/overlay",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(overlay_path(&srv_cfg.state.state_dir).exists());
+    assert_eq!(reload_cfg.load(Ordering::SeqCst), 0);
+
+    let (status, _, _) = send_request(
+        srv_cfg.addr,
+        Method::DELETE,
+        "/config/overlay?part=config",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(reload_cfg.load(Ordering::SeqCst), 1);
+    let after_cfg = load_overlay(&srv_cfg.state.state_dir).unwrap().unwrap();
+    assert!(after_cfg.config.is_none());
+    assert!(after_cfg.oc.is_some());
+
+    // 2. oc-only token: cannot delete ?part=config (404) or full overlay (404),
+    //    but CAN delete ?part=oc (202) while preserving config.
+    let (srv_oc, reload_oc) =
+        spawn_test_server(RuntimeStage::Mining, Some("k"), Some("oc"), None, false, 0, None).await;
+    write_overlay_atomic(
+        &srv_oc.state.state_dir,
+        &ConfigOverlay::new("test", Some(seeded_cfg.clone()), Some(seeded_oc.clone())),
+    )
+    .unwrap();
+
+    let (status, _, _) = send_request(
+        srv_oc.addr,
+        Method::DELETE,
+        "/config/overlay?part=config",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send_request(
+        srv_oc.addr,
+        Method::DELETE,
+        "/config/overlay",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(reload_oc.load(Ordering::SeqCst), 0);
+
+    let (status, _, _) = send_request(
+        srv_oc.addr,
+        Method::DELETE,
+        "/config/overlay?part=oc",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(reload_oc.load(Ordering::SeqCst), 1);
+    let after_oc = load_overlay(&srv_oc.state.state_dir).unwrap().unwrap();
+    assert_eq!(after_oc.config.as_ref(), Some(&seeded_cfg));
+    assert!(after_oc.oc.is_none());
+}
+
+#[tokio::test]
+async fn put_config_fails_closed_on_corrupt_overlay_and_oc_persist_error_rolls_back_and_prunes_legacy()
+{
+    use tominer_api::OcApplyResponse;
+
+    // 1. Corrupt config.overlay.json causes PUT /config to fail closed with 500 without wiping disk.
+    let (srv_cfg, reload_hits) =
+        spawn_test_server(RuntimeStage::Mining, Some("k"), Some("config"), None, false, 0, None)
+            .await;
+    let ov_path = overlay_path(&srv_cfg.state.state_dir);
+    std::fs::write(&ov_path, b"{not valid json").unwrap();
+
+    let (status, _, _) = send_request(
+        srv_cfg.addr,
+        Method::PUT,
+        "/config",
+        &[("X-API-Key", "k")],
+        Some(br#"{"user":"prl1qnew"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&ov_path).unwrap(), b"{not valid json");
+
+    // 2. PATCH /control/oc/0 migrates legacy numeric key "0" to canonical PCI key and removes "0".
+    let state_dir = tempfile::tempdir().unwrap();
+    let cfg = build_resolved_config(state_dir.path(), Some("k"), Some("oc"), None, false);
+    let snap = Arc::new(ArcSwap::from_pointee(sample_snapshot(RuntimeStage::Mining)));
+    let resets = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+    let resets_cb = Arc::clone(&resets);
+    let bridge = Arc::new(
+        DefaultControlBridge::new(Arc::clone(&snap)).with_oc_callbacks(
+            |targets| {
+                Ok(OcApplyResponse {
+                    applied: targets.iter().map(|(id, _, _)| *id).collect(),
+                    skipped: Vec::new(),
+                })
+            },
+            move |targets| {
+                let mut log = resets_cb.lock().unwrap();
+                for (id, _) in targets {
+                    log.push(*id);
+                }
+                Ok(OcApplyResponse {
+                    applied: targets.iter().map(|(id, _)| *id).collect(),
+                    skipped: Vec::new(),
+                })
+            },
+        ),
+    );
+    let api_state = Arc::new(
+        ApiState::new(snap, cfg, bridge, "1.1.2", 0, None)
+            .with_oc_cooldown(std::time::Duration::ZERO),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        serve_listener(listener, api_state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .unwrap();
+    });
+
+    // Reject unified fan target_c bounds outside 30..=95.
+    for bad in [br#"{"fan":{"target_c":29}}"#.as_slice(), br#"{"fan":{"target_c":96}}"#.as_slice()] {
+        let (status, _, _) = send_request(
+            addr,
+            Method::PUT,
+            "/control/oc/0",
+            &[("X-API-Key", "k")],
+            Some(bad),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let mut legacy_map = BTreeMap::new();
+    legacy_map.insert(
+        "0".to_string(),
+        OverlayGpuOc {
+            lmem: Some(405),
+            ..Default::default()
+        },
+    );
+    write_overlay_atomic(state_dir.path(), &ConfigOverlay::new("test", None, Some(legacy_map)))
+        .unwrap();
+
+    let (status, _, _) = send_request(
+        addr,
+        Method::PATCH,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":125}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ov = load_overlay(state_dir.path()).unwrap().unwrap().oc.unwrap();
+    assert!(!ov.contains_key("0"), "legacy numeric key must be removed");
+    let pci_entry = ov.get("0000:01:00.0").expect("canonical PCI key written");
+    assert_eq!(pci_entry.lmem, Some(405));
+    assert_eq!(pci_entry.core, Some(125));
+
+    // 3. When persisting fails after live apply_oc, best-effort rollback resets the applied GPU.
+    std::fs::write(overlay_path(state_dir.path()), b"{corrupt").unwrap();
+    let (status, _, _) = send_request(
+        addr,
+        Method::PUT,
+        "/control/oc/0",
+        &[("X-API-Key", "k")],
+        Some(br#"{"core":200}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(*resets.lock().unwrap(), vec![0]);
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn metrics_sanitizes_non_finite_floats_and_switch_pool_clears_stale_state() {
+    use tominer_api::PoolSwitchRequest;
+
+    let (srv, _) =
+        spawn_test_server(RuntimeStage::Mining, Some("k"), Some("pool"), None, false, 0, None)
+            .await;
+
+    let mut snap = (*srv.state.snapshot.load_full()).clone();
+    snap.hashrate = f64::NAN;
+    snap.pool.connected = true;
+    snap.pool.difficulty = Some(f64::INFINITY);
+    snap.pool.ping_ms = Some(42);
+    snap.gpus[0].hashrate = f64::NEG_INFINITY;
+    snap.gpus[0].sensors.temperature_c = Some(f64::NAN);
+    snap.gpus[0].sensors.hotspot_c = Some(f64::INFINITY);
+    snap.gpus[0].sensors.memory_temp_c = Some(f64::NEG_INFINITY);
+    snap.gpus[0].sensors.power_w = Some(f64::NAN);
+    srv.state.snapshot.store(Arc::new(snap));
+
+    let (status, _, body) = send_request(
+        srv.addr,
+        Method::GET,
+        "/metrics",
+        &[("X-API-Key", "k")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prom = String::from_utf8(body).unwrap();
+    assert!(!prom.contains("NaN"), "metrics leaked NaN:\n{prom}");
+    assert!(!prom.contains("inf"), "metrics leaked inf:\n{prom}");
+    assert!(prom.contains("tominer_rig_hashrate_hs 0.00"));
+    assert!(!prom.contains("prl_pool_difficulty "));
+    assert!(!prom.contains("sensor=\"core\""));
+
+    // Restore finite pool metrics, then verify switching to the same pool preserves state
+    // while switching to another pool clears connected/difficulty/ping_ms atomically.
+    let mut snap2 = (*srv.state.snapshot.load_full()).clone();
+    snap2.pool.connected = true;
+    snap2.pool.difficulty = Some(128.0);
+    snap2.pool.ping_ms = Some(17);
+    srv.state.snapshot.store(Arc::new(snap2));
+
+    let same = srv.state.control.switch_pool(PoolSwitchRequest::Index(0)).unwrap();
+    assert!(!same.changed);
+    let after_same = srv.state.snapshot.load();
+    assert!(after_same.pool.connected);
+    assert_eq!(after_same.pool.difficulty, Some(128.0));
+    assert_eq!(after_same.pool.ping_ms, Some(17));
+
+    let switched = srv.state.control.switch_pool(PoolSwitchRequest::Index(1)).unwrap();
+    assert!(switched.changed);
+    assert_eq!(switched.index, 1);
+    let after_switch = srv.state.snapshot.load();
+    assert!(!after_switch.pool.connected);
+    assert_eq!(after_switch.pool.difficulty, None);
+    assert_eq!(after_switch.pool.ping_ms, None);
+    assert_eq!(after_switch.pool.url, switched.url);
+}
+
+#[tokio::test]
+async fn serve_listener_enforces_header_read_timeout_and_keeps_health_responsive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (srv, _) = spawn_test_server(RuntimeStage::Mining, None, None, None, false, 0, None).await;
+
+    // Open a slowloris connection sending incomplete headers and never finishing `\r\n\r\n`.
+    let mut slow = TcpStream::connect(srv.addr).await.unwrap();
+    slow.write_all(b"GET /summary HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+
+    // `/health` stays immediately responsive while the slowloris socket is held open.
+    let (status, _, _) = send_request(srv.addr, Method::GET, "/health", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Server closes the slowloris socket shortly after `API_HEADER_READ_TIMEOUT` (5 s).
+    let mut buf = [0u8; 256];
+    let started = std::time::Instant::now();
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        slow.read(&mut buf),
+    )
+    .await
+    .expect("server must close slowloris connection within timeout");
+    match read_res {
+        Ok(0) | Err(_) => {}
+        Ok(n) => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                text.contains("408") || text.is_empty(),
+                "unexpected response to slowloris: {text:?}"
+            );
+        }
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "slowloris eviction took too long: {:?}",
+        started.elapsed()
+    );
+}

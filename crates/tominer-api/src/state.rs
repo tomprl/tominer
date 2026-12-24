@@ -485,43 +485,49 @@ impl ControlBridge for DefaultControlBridge {
     }
 
     fn switch_pool(&self, req: PoolSwitchRequest) -> Result<PoolSwitchResponse, ControlError> {
-        let cur = self.snapshot.load();
-        let count = cur.pool.pools.len();
-        if count == 0 {
-            return Err(ControlError::NoPoolsConfigured);
-        }
-        if let PoolSwitchRequest::Index(idx) = req {
-            if idx >= count {
-                return Err(ControlError::PoolIndexOutOfRange { index: idx, count });
-            }
-        }
-
-        let mut prev_index = cur.pool.index;
-        let new_snap = self.snapshot.rcu(|snap| {
-            let mut next = (**snap).clone();
-            let len = next.pool.pools.len();
+        let mut outcome: Result<PoolSwitchResponse, ControlError> =
+            Err(ControlError::NoPoolsConfigured);
+        self.snapshot.rcu(|snap| {
+            let len = snap.pool.pools.len();
             if len == 0 {
-                return next;
+                outcome = Err(ControlError::NoPoolsConfigured);
+                return Arc::clone(snap);
             }
-            prev_index = next.pool.index;
+            let prev_index = snap.pool.index;
             let target = match req {
-                PoolSwitchRequest::Index(i) => i.min(len - 1),
+                PoolSwitchRequest::Index(idx) => {
+                    if idx >= len {
+                        outcome = Err(ControlError::PoolIndexOutOfRange {
+                            index: idx,
+                            count: len,
+                        });
+                        return Arc::clone(snap);
+                    }
+                    idx
+                }
                 PoolSwitchRequest::Action(PoolSwitchAction::Next) => (prev_index + 1) % len,
                 PoolSwitchRequest::Action(PoolSwitchAction::Prev) => (prev_index + len - 1) % len,
             };
+
+            let mut next = (**snap).clone();
+            let changed = target != prev_index;
+            let url = next.pool.pools[target].clone();
             next.pool.index = target;
-            next.pool.url = next.pool.pools[target].clone();
-            next
+            next.pool.url = url.clone();
+            if changed {
+                next.pool.connected = false;
+                next.pool.difficulty = None;
+                next.pool.ping_ms = None;
+            }
+            outcome = Ok(PoolSwitchResponse {
+                index: target,
+                url,
+                changed,
+            });
+            Arc::new(next)
         });
 
-        let _ = new_snap;
-        let latest = self.snapshot.load();
-        let resp = PoolSwitchResponse {
-            index: latest.pool.index,
-            url: latest.pool.url.clone(),
-            changed: latest.pool.index != prev_index,
-        };
-
+        let resp = outcome?;
         if let Some(ref cb) = self.on_pool_switch {
             cb(resp.clone());
         }

@@ -162,7 +162,7 @@ impl TimeWindow {
             input: input.to_string(),
         })?;
 
-        if start_minute == end_minute {
+        if start_minute == end_minute || (start_minute == MINUTES_PER_DAY && end_minute == 0) {
             return Err(ScheduleError::InvalidWindow {
                 input: input.to_string(),
             });
@@ -389,6 +389,7 @@ mod tests {
         for bad in [
             "12:00-12:00",
             "00:00-00:00",
+            "24:00-00:00",
             "25:00-26:00",
             "24:01-24:00",
             "00:60-01:00",

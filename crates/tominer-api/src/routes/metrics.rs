@@ -30,7 +30,11 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
 
     out.push_str("# HELP tominer_rig_hashrate_hs Rig-wide PearlHash rate in 1x protocol MACs/s (tiles/s * DAF).\n");
     out.push_str("# TYPE tominer_rig_hashrate_hs gauge\n");
-    let _ = writeln!(out, "tominer_rig_hashrate_hs {:.2}", snap.hashrate);
+    let _ = writeln!(
+        out,
+        "tominer_rig_hashrate_hs {:.2}",
+        finite_or_zero(snap.hashrate)
+    );
 
     // 2. Pool state
     out.push_str("# HELP prl_pool_connected 1 when connected and authorized to the active pool.\n");
@@ -43,7 +47,7 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
         u8::from(snap.pool.connected)
     );
 
-    if let Some(diff) = snap.pool.difficulty {
+    if let Some(diff) = snap.pool.difficulty.filter(|v| v.is_finite()) {
         out.push_str("# HELP prl_pool_difficulty Current pool share difficulty.\n");
         out.push_str("# TYPE prl_pool_difficulty gauge\n");
         let _ = writeln!(out, "prl_pool_difficulty {diff}");
@@ -67,7 +71,7 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
                 escape_prom_label(g.pci_bus_id.as_str()),
                 escape_prom_label(&g.vendor.to_string()),
                 escape_prom_label(&g.arch),
-                g.hashrate
+                finite_or_zero(g.hashrate)
             );
         }
 
@@ -93,21 +97,21 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
     let mut temp_lines = String::new();
     for g in &snap.gpus {
         let pci = escape_prom_label(g.pci_bus_id.as_str());
-        if let Some(t) = g.sensors.temperature_c {
+        if let Some(t) = g.sensors.temperature_c.filter(|v| v.is_finite()) {
             let _ = writeln!(
                 temp_lines,
                 "prl_gpu_temperature_celsius{{gpu=\"{}\",pci_bus_id=\"{pci}\",sensor=\"core\"}} {t:.1}",
                 g.id
             );
         }
-        if let Some(t) = g.sensors.hotspot_c {
+        if let Some(t) = g.sensors.hotspot_c.filter(|v| v.is_finite()) {
             let _ = writeln!(
                 temp_lines,
                 "prl_gpu_temperature_celsius{{gpu=\"{}\",pci_bus_id=\"{pci}\",sensor=\"hotspot\"}} {t:.1}",
                 g.id
             );
         }
-        if let Some(t) = g.sensors.memory_temp_c {
+        if let Some(t) = g.sensors.memory_temp_c.filter(|v| v.is_finite()) {
             let _ = writeln!(
                 temp_lines,
                 "prl_gpu_temperature_celsius{{gpu=\"{}\",pci_bus_id=\"{pci}\",sensor=\"memory\"}} {t:.1}",
@@ -124,7 +128,7 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
     // 6. Power draw (strictly omit None)
     let mut power_lines = String::new();
     for g in &snap.gpus {
-        if let Some(w) = g.sensors.power_w {
+        if let Some(w) = g.sensors.power_w.filter(|v| v.is_finite()) {
             let pci = escape_prom_label(g.pci_bus_id.as_str());
             let _ = writeln!(
                 power_lines,
@@ -216,6 +220,10 @@ pub async fn metrics(State(state): State<Arc<ApiState>>) -> Response {
         .header(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)
         .body(Body::from(out))
         .expect("valid prometheus metrics response")
+}
+
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
 }
 
 fn escape_prom_label(val: &str) -> String {

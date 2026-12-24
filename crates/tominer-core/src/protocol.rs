@@ -649,12 +649,23 @@ impl PeriodicPatternSpec {
                 reason: "periodic pattern strides must not be empty".into(),
             });
         }
+        let mut total_len = 1usize;
         for &(stride, count) in &self.strides {
             if stride == 0 || count == 0 {
                 return Err(ProtocolError::InvalidMiningParams {
                     reason: format!(
                         "periodic pattern step ({stride}, {count}) must have non-zero stride and count"
                     ),
+                });
+            }
+            total_len = total_len
+                .checked_mul(count as usize)
+                .ok_or_else(|| ProtocolError::InvalidMiningParams {
+                    reason: "periodic pattern length overflows usize".into(),
+                })?;
+            if total_len > 256 {
+                return Err(ProtocolError::InvalidMiningParams {
+                    reason: format!("periodic pattern length {total_len} exceeds maximum 256"),
                 });
             }
         }
@@ -2049,5 +2060,29 @@ mod tests {
         let cfg_r4 = PearlMiningConfig::with_strided_rdna4_8x16(p_8x16);
         assert!(cfg_r4.validate().is_ok());
         assert!(cfg_r4.is_strided_rdna4_8x16());
+    }
+
+    #[test]
+    fn periodic_pattern_validate_rejects_oversized_and_overflow_before_alloc() {
+        let oversized = PeriodicPatternSpec {
+            strides: vec![(1, 17), (17, 16)], // 272 > 256
+        };
+        assert!(matches!(
+            oversized.validate(),
+            Err(ProtocolError::InvalidMiningParams { .. })
+        ));
+
+        let huge = PeriodicPatternSpec {
+            strides: vec![(1, 100_000), (100_000, 100_000)],
+        };
+        assert!(matches!(
+            huge.validate(),
+            Err(ProtocolError::InvalidMiningParams { .. })
+        ));
+
+        let boundary = PeriodicPatternSpec {
+            strides: vec![(1, 256)],
+        };
+        assert!(boundary.validate().is_ok());
     }
 }

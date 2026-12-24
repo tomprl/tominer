@@ -77,10 +77,15 @@ pub async fn get_config(State(state): State<Arc<ApiState>>) -> Response {
         return json_error(StatusCode::NOT_FOUND, "API control is disabled");
     }
 
-    let overlay = match load_overlay(&state.state_dir) {
-        Ok(ov) => ov.map(redact_overlay_secrets),
-        Err(err) => {
+    let state_dir = state.state_dir.clone();
+    let overlay = match tokio::task::spawn_blocking(move || load_overlay(&state_dir)).await {
+        Ok(Ok(ov)) => ov.map(redact_overlay_secrets),
+        Ok(Err(err)) => {
             tracing::warn!(error = %err, "failed to read config.overlay.json for GET /config");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "overlay load task failed for GET /config");
             None
         }
     };
@@ -207,12 +212,22 @@ pub async fn put_config(
     }
 
     let _overlay_guard = state.overlay_lock.lock().await;
-    let existing_oc = match load_overlay(&state.state_dir) {
-        Ok(Some(existing)) => existing.oc,
-        Ok(None) => None,
+    let load_dir = state.state_dir.clone();
+    let existing_oc = match tokio::task::spawn_blocking(move || load_overlay(&load_dir)).await {
+        Ok(Ok(Some(existing))) => existing.oc,
+        Ok(Ok(None)) => None,
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "failed to read existing overlay before PUT /config; failing closed");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read existing config.overlay.json: {err}"),
+            );
+        }
         Err(err) => {
-            tracing::warn!(error = %err, "failed to read existing overlay before PUT /config");
-            None
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("overlay read task failed: {err}"),
+            );
         }
     };
 
@@ -235,11 +250,24 @@ pub async fn put_config(
         }
     }
 
-    if let Err(err) = write_overlay_atomic(&state.state_dir, &overlay) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to persist config.overlay.json: {err}"),
-        );
+    let write_dir = state.state_dir.clone();
+    let overlay_to_write = overlay.clone();
+    match tokio::task::spawn_blocking(move || write_overlay_atomic(&write_dir, &overlay_to_write))
+        .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist config.overlay.json: {err}"),
+            );
+        }
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("overlay write task failed: {err}"),
+            );
+        }
     }
 
     drop(_overlay_guard);
@@ -275,8 +303,8 @@ pub async fn delete_config_overlay(
     ClientIp(client_ip): ClientIp,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if !state.api_control.config {
-        return json_error(StatusCode::NOT_FOUND, "API config control is disabled");
+    if !state.api_control.config && !state.api_control.oc {
+        return json_error(StatusCode::NOT_FOUND, "API config/OC control is disabled");
     }
 
     let part = match query.get("part").map(String::as_str) {
@@ -291,39 +319,71 @@ pub async fn delete_config_overlay(
         }
     };
 
+    match part {
+        Some(OverlayPart::Oc) if !state.api_control.oc => {
+            return json_error(StatusCode::NOT_FOUND, "API OC control is disabled");
+        }
+        Some(OverlayPart::Config) | None if !state.api_control.config => {
+            return json_error(StatusCode::NOT_FOUND, "API config control is disabled");
+        }
+        _ => {}
+    }
+
     let mut limiter = state.reconfig_tracker.lock().await;
     if let Err(retry_after) = limiter.check() {
         return too_many_requests(retry_after);
     }
 
     let _overlay_guard = state.overlay_lock.lock().await;
+    let load_dir = state.state_dir.clone();
+    let existing = match tokio::task::spawn_blocking(move || load_overlay(&load_dir)).await {
+        Ok(Ok(Some(ov))) => ov,
+        Ok(Ok(None)) => {
+            return json_error(StatusCode::NOT_FOUND, "config overlay not found");
+        }
+        Ok(Err(err)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read config.overlay.json: {err}"),
+            );
+        }
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("overlay read task failed: {err}"),
+            );
+        }
+    };
+
     match part {
-        None => match delete_overlay(&state.state_dir) {
-            Ok(true) => {}
-            Ok(false) => {
-                return json_error(StatusCode::NOT_FOUND, "config overlay not found");
-            }
-            Err(err) => {
+        None => {
+            if existing.oc.is_some() && !state.api_control.oc {
                 return json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to delete config.overlay.json: {err}"),
+                    StatusCode::FORBIDDEN,
+                    "deleting an overlay containing an 'oc' section requires api-control 'oc' (use ?part=config to delete only the config section)",
                 );
             }
-        },
-        Some(selected) => {
-            let existing = match load_overlay(&state.state_dir) {
-                Ok(Some(ov)) => ov,
-                Ok(None) => {
+            let del_dir = state.state_dir.clone();
+            match tokio::task::spawn_blocking(move || delete_overlay(&del_dir)).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
                     return json_error(StatusCode::NOT_FOUND, "config overlay not found");
+                }
+                Ok(Err(err)) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to delete config.overlay.json: {err}"),
+                    );
                 }
                 Err(err) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("failed to read config.overlay.json: {err}"),
+                        format!("overlay delete task failed: {err}"),
                     );
                 }
-            };
-
+            }
+        }
+        Some(selected) => {
             let (new_cfg, new_oc) = match selected {
                 OverlayPart::Config => {
                     if existing.config.is_none() {
@@ -346,19 +406,41 @@ pub async fn delete_config_overlay(
             };
 
             if new_cfg.is_none() && new_oc.is_none() {
-                if let Err(err) = delete_overlay(&state.state_dir) {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("failed to delete config.overlay.json: {err}"),
-                    );
+                let del_dir = state.state_dir.clone();
+                match tokio::task::spawn_blocking(move || delete_overlay(&del_dir)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to delete config.overlay.json: {err}"),
+                        );
+                    }
+                    Err(err) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("overlay delete task failed: {err}"),
+                        );
+                    }
                 }
             } else {
                 let updated = ConfigOverlay::new(client_ip, new_cfg, new_oc);
-                if let Err(err) = write_overlay_atomic(&state.state_dir, &updated) {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("failed to update config.overlay.json: {err}"),
-                    );
+                let write_dir = state.state_dir.clone();
+                match tokio::task::spawn_blocking(move || write_overlay_atomic(&write_dir, &updated))
+                    .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to update config.overlay.json: {err}"),
+                        );
+                    }
+                    Err(err) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("overlay write task failed: {err}"),
+                        );
+                    }
                 }
             }
         }

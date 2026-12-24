@@ -12,6 +12,9 @@ use http::StatusCode;
 
 use tominer_core::config::{
     delete_overlay, load_overlay, write_overlay_atomic, ConfigOverlay, OverlayGpuOc, PowerLimit,
+    GPU_CORE_OFFSET_MAX_MHZ, GPU_CORE_OFFSET_MIN_MHZ, GPU_FAN_PCT_MAX, GPU_FAN_TARGET_MAX_C,
+    GPU_FAN_TARGET_MIN_C, GPU_LCORE_MAX_MHZ, GPU_LMEM_MAX_MHZ, GPU_MEM_OFFSET_MAX_MHZ,
+    GPU_MEM_OFFSET_MIN_MHZ, GPU_VDDC_OFFSET_MAX_MV, GPU_VDDC_OFFSET_MIN_MV,
 };
 use tominer_core::types::{GpuRuntimeSnapshot, PciBusId};
 
@@ -146,16 +149,81 @@ async fn handle_mutate_oc(
 
     let _overlay_guard = state.overlay_lock.lock().await;
 
-    let result = match state.control.apply_oc(target_id, payload.clone(), merge) {
-        Ok(resp) => resp,
-        Err(err) => return map_oc_error(err),
+    let control = Arc::clone(&state.control);
+    let apply_payload = payload.clone();
+    let result = match tokio::task::spawn_blocking(move || {
+        control.apply_oc(target_id, apply_payload, merge)
+    })
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => return map_oc_error(err),
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("OC apply task failed: {err}"),
+            );
+        }
     };
 
-    if let Err((status, msg)) = persist_oc_apply(&state, &client_ip, &result, &payload, merge) {
-        return json_error(status, msg);
-    }
+    let persist_state = Arc::clone(&state);
+    let persist_ip = client_ip.clone();
+    let persist_result = result.clone();
+    let persist_payload = payload.clone();
+    let persist_res = tokio::task::spawn_blocking(move || {
+        persist_oc_apply(
+            &persist_state,
+            &persist_ip,
+            &persist_result,
+            &persist_payload,
+            merge,
+        )
+    })
+    .await;
 
-    (StatusCode::OK, Json(result)).into_response()
+    match persist_res {
+        Ok(Ok(())) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err((status, msg))) => {
+            rollback_applied_gpus(&state, &result.applied).await;
+            json_error(status, msg)
+        }
+        Err(err) => {
+            rollback_applied_gpus(&state, &result.applied).await;
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("OC persistence task failed: {err}"),
+            )
+        }
+    }
+}
+
+async fn rollback_applied_gpus(state: &Arc<ApiState>, applied: &[u32]) {
+    if applied.is_empty() {
+        return;
+    }
+    let control = Arc::clone(&state.control);
+    let gpu_ids = applied.to_vec();
+    match tokio::task::spawn_blocking(move || {
+        for gpu_id in gpu_ids {
+            if let Err(rb_err) = control.reset_oc(Some(gpu_id)) {
+                tracing::error!(
+                    gpu_id,
+                    error = %rb_err,
+                    "best-effort OC rollback failed after config.overlay.json persistence error"
+                );
+            }
+        }
+    })
+    .await
+    {
+        Ok(()) => {}
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "best-effort OC rollback task panicked after config.overlay.json persistence error"
+            );
+        }
+    }
 }
 
 async fn handle_delete_oc(
@@ -178,16 +246,34 @@ async fn handle_delete_oc(
 
     let _overlay_guard = state.overlay_lock.lock().await;
 
-    let result = match state.control.reset_oc(target_id) {
-        Ok(resp) => resp,
-        Err(err) => return map_oc_error(err),
+    let control = Arc::clone(&state.control);
+    let result = match tokio::task::spawn_blocking(move || control.reset_oc(target_id)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => return map_oc_error(err),
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("OC reset task failed: {err}"),
+            );
+        }
     };
 
-    if let Err((status, msg)) = persist_oc_reset(&state, &client_ip, target_id.is_none(), &result) {
-        return json_error(status, msg);
+    let persist_state = Arc::clone(&state);
+    let persist_ip = client_ip.clone();
+    let persist_result = result.clone();
+    let reset_all = target_id.is_none();
+    match tokio::task::spawn_blocking(move || {
+        persist_oc_reset(&persist_state, &persist_ip, reset_all, &persist_result)
+    })
+    .await
+    {
+        Ok(Ok(())) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("OC reset persistence task failed: {err}"),
+        ),
     }
-
-    (StatusCode::OK, Json(result)).into_response()
 }
 
 fn resolve_gpu_selector(
@@ -219,33 +305,37 @@ fn validate_oc_payload(payload: &OcMutationPayload) -> Result<(), String> {
         return Err("at least one OC field must be provided".to_string());
     }
     if let Some(core) = payload.core {
-        if !(-4000..=4000).contains(&core) {
-            return Err(format!("core offset {core} MHz out of range (-4000..=4000)"));
+        if !(GPU_CORE_OFFSET_MIN_MHZ..=GPU_CORE_OFFSET_MAX_MHZ).contains(&core) {
+            return Err(format!(
+                "core offset {core} MHz out of range ({GPU_CORE_OFFSET_MIN_MHZ}..={GPU_CORE_OFFSET_MAX_MHZ})"
+            ));
         }
     }
     if let Some(lcore) = payload.lcore {
-        if lcore > 20000 {
-            return Err(format!("locked core clock {lcore} MHz out of range (0..=20000)"));
+        if lcore > GPU_LCORE_MAX_MHZ {
+            return Err(format!(
+                "locked core clock {lcore} MHz out of range (0..={GPU_LCORE_MAX_MHZ})"
+            ));
         }
     }
     if let Some(mem) = payload.mem {
-        if !(-30000..=30000).contains(&mem) {
+        if !(GPU_MEM_OFFSET_MIN_MHZ..=GPU_MEM_OFFSET_MAX_MHZ).contains(&mem) {
             return Err(format!(
-                "memory offset {mem} MHz out of range (-30000..=30000)"
+                "memory offset {mem} MHz out of range ({GPU_MEM_OFFSET_MIN_MHZ}..={GPU_MEM_OFFSET_MAX_MHZ})"
             ));
         }
     }
     if let Some(lmem) = payload.lmem {
-        if lmem > 30000 {
+        if lmem > GPU_LMEM_MAX_MHZ {
             return Err(format!(
-                "locked memory clock {lmem} MHz out of range (0..=30000)"
+                "locked memory clock {lmem} MHz out of range (0..={GPU_LMEM_MAX_MHZ})"
             ));
         }
     }
     if let Some(vddc) = payload.vddc_offset {
-        if !(-500..=0).contains(&vddc) {
+        if !(GPU_VDDC_OFFSET_MIN_MV..=GPU_VDDC_OFFSET_MAX_MV).contains(&vddc) {
             return Err(format!(
-                "vddc_offset {vddc} mV out of range (-500..=0)"
+                "vddc_offset {vddc} mV out of range ({GPU_VDDC_OFFSET_MIN_MV}..={GPU_VDDC_OFFSET_MAX_MV})"
             ));
         }
     }
@@ -255,8 +345,10 @@ fn validate_oc_payload(payload: &OcMutationPayload) -> Result<(), String> {
     if let Some(ref fan) = payload.fan {
         match fan {
             OcFanSetting::Fixed(pct) => {
-                if *pct > 100 {
-                    return Err(format!("fan duty {pct}% out of range (0..=100)"));
+                if *pct > GPU_FAN_PCT_MAX {
+                    return Err(format!(
+                        "fan duty {pct}% out of range (0..={GPU_FAN_PCT_MAX})"
+                    ));
                 }
             }
             OcFanSetting::Auto {
@@ -264,18 +356,22 @@ fn validate_oc_payload(payload: &OcMutationPayload) -> Result<(), String> {
                 min_pct,
                 max_pct,
             } => {
-                if *target_c > 120 {
+                if !(GPU_FAN_TARGET_MIN_C..=GPU_FAN_TARGET_MAX_C).contains(target_c) {
                     return Err(format!(
-                        "fan target_c {target_c}°C out of range (0..=120)"
+                        "fan target_c {target_c}°C out of range ({GPU_FAN_TARGET_MIN_C}..={GPU_FAN_TARGET_MAX_C})"
                     ));
                 }
                 let min = min_pct.unwrap_or(30);
-                let max = max_pct.unwrap_or(100);
-                if min > 100 {
-                    return Err(format!("fan min_pct {min}% out of range (0..=100)"));
+                let max = max_pct.unwrap_or(GPU_FAN_PCT_MAX);
+                if min > GPU_FAN_PCT_MAX {
+                    return Err(format!(
+                        "fan min_pct {min}% out of range (0..={GPU_FAN_PCT_MAX})"
+                    ));
                 }
-                if max > 100 {
-                    return Err(format!("fan max_pct {max}% out of range (0..=100)"));
+                if max > GPU_FAN_PCT_MAX {
+                    return Err(format!(
+                        "fan max_pct {max}% out of range (0..={GPU_FAN_PCT_MAX})"
+                    ));
                 }
                 if min >= max {
                     return Err(format!(
@@ -316,8 +412,16 @@ fn persist_oc_apply(
         let Some(key) = gpu_overlay_key(&snap.gpus, gpu_id) else {
             continue;
         };
+        let legacy_key = gpu_id.to_string();
+        let legacy_entry = if legacy_key != key {
+            oc_map.remove(&legacy_key)
+        } else {
+            None
+        };
         if merge {
-            let entry = oc_map.entry(key).or_default();
+            let entry = oc_map
+                .entry(key)
+                .or_insert_with(|| legacy_entry.unwrap_or_default());
             merge_overlay_entry(entry, &incoming);
         } else {
             oc_map.insert(key, incoming.clone());
