@@ -49,8 +49,8 @@ pub(crate) unsafe fn load_system_library(
 
 pub use oc::helper_ipc::{
     read_helper_frame, write_helper_frame, HelperFrameReader, OcHelperRequest, OcHelperResponse,
-    PeerCredentials, DEFAULT_MAX_FRAME_READ_DURATION, HELPER_IPC_PROTOCOL_VERSION,
-    HELPER_LEASE_SECS,
+    PeerCredentials, DEFAULT_CLIENT_IO_TIMEOUT, DEFAULT_MAX_FRAME_READ_DURATION,
+    HELPER_IPC_PROTOCOL_VERSION, HELPER_LEASE_SECS,
 };
 #[cfg(any(unix, windows))]
 pub use oc::helper_ipc::OcHelperClient;
@@ -62,13 +62,13 @@ pub use oc::presets::{
 };
 pub use oc::rollback::{GpuBaselineSnapshot, OcController, OC_BASELINE_FILENAME};
 pub use oc::tuner::{
-    checkpoint_path, default_tuned_output_path, StepMeasurement, TuneAction, TuneCandidate,
-    TuneCheckpoint, TuneConfig, TuneDeviceMetadata, TuneStage, TuneStateMachine,
+    checkpoint_path, default_tuned_output_path, CoarseSweepAxis, StepMeasurement, TuneAction,
+    TuneCandidate, TuneCheckpoint, TuneConfig, TuneDeviceMetadata, TuneStage, TuneStateMachine,
     TunedProfileToml,
 };
 pub use oc::{
-    DevicePin, GpuOcSpec, InProcessOcBackend, InProcessOcConfig, MockOcBackend, OcApplyResult,
-    OcApplyStatus, OcBackend, OcError,
+    AppliedOcDomains, DevicePin, GpuOcSpec, InProcessOcBackend, InProcessOcConfig, MockOcBackend,
+    OcApplyResult, OcApplyStatus, OcBackend, OcError,
 };
 pub use safety_loop::{
     EmergencyShutdownTrigger, FanCommand, FanCommandReason, GpuSafetyPolicy, SafetyConfigError,

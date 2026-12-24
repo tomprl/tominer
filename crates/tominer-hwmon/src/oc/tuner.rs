@@ -229,6 +229,15 @@ impl TunedProfileToml {
     }
 }
 
+/// Active coarse-sweep axis so power-limit and VDDC-offset optima are discovered independently.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoarseSweepAxis {
+    #[default]
+    Power,
+    Vddc,
+}
+
 /// Disk-persisted checkpoint saved after every sweep step (`$STATE_DIR/tune-state-<pci>.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TuneCheckpoint {
@@ -246,6 +255,8 @@ pub struct TuneCheckpoint {
     pub mem_probe_queue: Vec<u32>,
     pub mem_probe_idx: usize,
     pub locked_mem_mhz: Option<u32>,
+    #[serde(default)]
+    pub coarse_axis: CoarseSweepAxis,
     pub coarse_power_w: u32,
     pub coarse_vddc_mv: i32,
     pub fine_queue: Vec<TuneCandidate>,
@@ -312,6 +323,7 @@ impl TuneStateMachine {
                 mem_probe_queue,
                 mem_probe_idx: 0,
                 locked_mem_mhz: None,
+                coarse_axis: CoarseSweepAxis::Power,
                 coarse_power_w,
                 coarse_vddc_mv: 0,
                 fine_queue: Vec::new(),
@@ -336,26 +348,39 @@ impl TuneStateMachine {
         Ok(Self { state })
     }
 
-    /// Atomically persists the current sweep state to `<state_dir>/tune-state-<pci>.json`.
+    /// Atomically persists the current sweep state to `<state_dir>/tune-state-<pci>.json`
+    /// using an unpredictable `create_new(true)` `0o600` temp file + `sync_all()` + rename.
     pub fn save_checkpoint(&self) -> Result<PathBuf, OcError> {
         fs::create_dir_all(&self.state.config.state_dir)
             .map_err(|e| OcError::Io(format!("create state_dir: {e}")))?;
         let final_path = checkpoint_path(&self.state.config.state_dir, &self.state.device.pci_bus_id);
-        let tmp_path = final_path.with_extension(format!("json.tmp.{}", std::process::id()));
+        let rand_suffix: u64 = rand::random();
+        let tmp_path = final_path.with_extension(format!(
+            "json.tmp.{}.{rand_suffix:016x}",
+            std::process::id()
+        ));
         let bytes = serde_json::to_vec_pretty(&self.state)
             .map_err(|e| OcError::Io(format!("serialize tune checkpoint: {e}")))?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(&tmp_path)
             .map_err(|e| OcError::Io(format!("open tmp checkpoint: {e}")))?;
-        f.write_all(&bytes)
-            .and_then(|_| f.sync_all())
-            .map_err(|e| OcError::Io(format!("write tmp checkpoint: {e}")))?;
+        if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(OcError::Io(format!("write tmp checkpoint: {e}")));
+        }
         drop(f);
-        fs::rename(&tmp_path, &final_path)
-            .map_err(|e| OcError::Io(format!("rename checkpoint: {e}")))?;
+        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(OcError::Io(format!("rename checkpoint: {e}")));
+        }
         Ok(final_path)
     }
 
@@ -493,16 +518,14 @@ impl TuneStateMachine {
                 if self.passes_constraints(&meas) {
                     self.state.locked_mem_mhz = cand.lmem_mhz;
                     self.maybe_update_best(&cand, &meas);
-                    self.prepare_first_coarse_step();
-                    self.state.stage = TuneStage::PowerVddcSweep;
+                    self.enter_coarse_or_fine_stage();
                 } else {
                     self.state.blacklisted.push(cand);
                     self.state.mem_probe_idx += 1;
                     if self.state.mem_probe_idx >= self.state.mem_probe_queue.len() {
                         // Fallback to stock memory clock if all low-mem locks lose > budget.
                         self.state.locked_mem_mhz = None;
-                        self.prepare_first_coarse_step();
-                        self.state.stage = TuneStage::PowerVddcSweep;
+                        self.enter_coarse_or_fine_stage();
                     }
                 }
             }
@@ -520,8 +543,16 @@ impl TuneStateMachine {
                     }
                 } else {
                     self.state.blacklisted.push(cand);
-                    self.build_fine_queue();
-                    self.state.stage = TuneStage::FineSweep;
+                    // Power axis hit constraint boundary -> pivot to independent VDDC axis around
+                    // the best power limit found so far instead of terminating both axes together.
+                    if self.state.coarse_axis == CoarseSweepAxis::Power
+                        && self.begin_vddc_coarse_axis()
+                    {
+                        // Continue in PowerVddcSweep on the VDDC axis.
+                    } else {
+                        self.build_fine_queue();
+                        self.state.stage = TuneStage::FineSweep;
+                    }
                 }
             }
             TuneStage::FineSweep => {
@@ -582,8 +613,7 @@ impl TuneStateMachine {
                 self.state.mem_probe_idx += 1;
                 if self.state.mem_probe_idx >= self.state.mem_probe_queue.len() {
                     self.state.locked_mem_mhz = None;
-                    self.prepare_first_coarse_step();
-                    self.state.stage = TuneStage::PowerVddcSweep;
+                    self.enter_coarse_or_fine_stage();
                 }
             }
             TuneStage::PowerVddcSweep => {
@@ -662,18 +692,43 @@ impl TuneStateMachine {
         }
     }
 
-    fn prepare_first_coarse_step(&mut self) {
-        self.state.coarse_power_w = self
-            .state
-            .device
-            .nominal_power_w
-            .saturating_sub(15)
-            .max(self.state.device.min_power_w);
-        self.state.coarse_vddc_mv = if self.state.device.supports_vddc_offset {
-            -25_i32.max(self.state.device.min_vddc_offset_mv)
+    fn enter_coarse_or_fine_stage(&mut self) {
+        if self.prepare_first_coarse_step() {
+            self.state.stage = TuneStage::PowerVddcSweep;
         } else {
-            0
-        };
+            self.build_fine_queue();
+            self.state.stage = TuneStage::FineSweep;
+        }
+    }
+
+    fn prepare_first_coarse_step(&mut self) -> bool {
+        if self.state.device.nominal_power_w > self.state.device.min_power_w {
+            self.state.coarse_axis = CoarseSweepAxis::Power;
+            self.state.coarse_power_w = self
+                .state
+                .device
+                .nominal_power_w
+                .saturating_sub(15)
+                .max(self.state.device.min_power_w);
+            self.state.coarse_vddc_mv = 0;
+            return true;
+        }
+        self.begin_vddc_coarse_axis()
+    }
+
+    fn begin_vddc_coarse_axis(&mut self) -> bool {
+        if self.state.device.supports_vddc_offset && self.state.device.min_vddc_offset_mv < 0 {
+            self.state.coarse_axis = CoarseSweepAxis::Vddc;
+            self.state.coarse_power_w = self
+                .state
+                .best_candidate
+                .power_limit_w
+                .unwrap_or(self.state.device.nominal_power_w);
+            self.state.coarse_vddc_mv = (-25_i32).max(self.state.device.min_vddc_offset_mv);
+            true
+        } else {
+            false
+        }
     }
 
     fn next_coarse_candidate(&self) -> TuneCandidate {
@@ -689,23 +744,31 @@ impl TuneStateMachine {
     }
 
     fn advance_coarse_step(&mut self) -> bool {
-        let mut advanced = false;
-        if self.state.coarse_power_w > self.state.device.min_power_w {
-            self.state.coarse_power_w = self
-                .state
-                .coarse_power_w
-                .saturating_sub(15)
-                .max(self.state.device.min_power_w);
-            advanced = true;
+        match self.state.coarse_axis {
+            CoarseSweepAxis::Power => {
+                if self.state.coarse_power_w > self.state.device.min_power_w {
+                    self.state.coarse_power_w = self
+                        .state
+                        .coarse_power_w
+                        .saturating_sub(15)
+                        .max(self.state.device.min_power_w);
+                    true
+                } else {
+                    self.begin_vddc_coarse_axis()
+                }
+            }
+            CoarseSweepAxis::Vddc => {
+                if self.state.device.supports_vddc_offset
+                    && self.state.coarse_vddc_mv > self.state.device.min_vddc_offset_mv
+                {
+                    self.state.coarse_vddc_mv = (self.state.coarse_vddc_mv - 25)
+                        .max(self.state.device.min_vddc_offset_mv);
+                    true
+                } else {
+                    false
+                }
+            }
         }
-        if self.state.device.supports_vddc_offset
-            && self.state.coarse_vddc_mv > self.state.device.min_vddc_offset_mv
-        {
-            self.state.coarse_vddc_mv = (self.state.coarse_vddc_mv - 25)
-                .max(self.state.device.min_vddc_offset_mv);
-            advanced = true;
-        }
-        advanced
     }
 
     fn build_fine_queue(&mut self) {
@@ -930,5 +993,168 @@ mod tests {
         assert!(toml_text.contains("[winning_profile]"));
         assert!(toml_text.contains("lmem_mhz = 405"));
         assert!(toml_text.contains("measured_efficiency_hw"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cp_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "tune checkpoint must be written with 0600 permissions");
+        }
+    }
+
+    #[test]
+    fn coarse_sweep_decouples_power_and_vddc_axes_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TuneConfig {
+            device: "0".into(),
+            loss_budget_pct: 3.0,
+            step_secs: 30,
+            temp_limit_c: 85.0,
+            output_path: None,
+            state_dir: dir.path().to_path_buf(),
+            allow_unmonitored: false,
+            apply: false,
+        };
+        let mut sm = TuneStateMachine::new(cfg, sample_meta(), "1.1.2").unwrap();
+        sm.complete_preflight(true).unwrap();
+
+        // Baseline: 400 H/s @ 300 W (floor = 388 H/s)
+        let _ = sm.next_action();
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 400.0,
+            power_w: Some(300.0),
+            temperature_c: Some(66.0),
+            pow_ref_errors: 0,
+        })
+        .unwrap();
+
+        // MemLockProbe 405 MHz passes
+        let _ = sm.next_action();
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 398.0,
+            power_w: Some(280.0),
+            temperature_c: Some(63.0),
+            pow_ref_errors: 0,
+        })
+        .unwrap();
+
+        // Coarse Power step 1: 285 W, NO vddc offset yet!
+        let TuneAction::RunTrial {
+            stage: TuneStage::PowerVddcSweep,
+            candidate: c1,
+            ..
+        } = sm.next_action()
+        else {
+            panic!("expected PowerVddcSweep step 1");
+        };
+        assert_eq!(c1.power_limit_w, Some(285));
+        assert_eq!(c1.vddc_offset_mv, None);
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 396.0,
+            power_w: Some(265.0),
+            temperature_c: Some(61.0),
+            pow_ref_errors: 0,
+        })
+        .unwrap();
+
+        // Coarse Power step 2: 270 W, still NO vddc offset!
+        let TuneAction::RunTrial {
+            stage: TuneStage::PowerVddcSweep,
+            candidate: c2,
+            ..
+        } = sm.next_action()
+        else {
+            panic!("expected PowerVddcSweep step 2");
+        };
+        assert_eq!(c2.power_limit_w, Some(270));
+        assert_eq!(c2.vddc_offset_mv, None);
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 394.0,
+            power_w: Some(245.0),
+            temperature_c: Some(59.0),
+            pow_ref_errors: 0,
+        })
+        .unwrap();
+
+        // Coarse Power step 3: 255 W exceeds 3% loss budget (< 388 H/s) -> pivots to VDDC axis
+        // pinned at the best power limit (270 W) instead of ending coarse sweep!
+        let TuneAction::RunTrial {
+            stage: TuneStage::PowerVddcSweep,
+            candidate: c3,
+            ..
+        } = sm.next_action()
+        else {
+            panic!("expected PowerVddcSweep step 3");
+        };
+        assert_eq!(c3.power_limit_w, Some(255));
+        assert_eq!(c3.vddc_offset_mv, None);
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 375.0,
+            power_w: Some(230.0),
+            temperature_c: Some(57.0),
+            pow_ref_errors: 0,
+        })
+        .unwrap();
+        assert_eq!(sm.stage(), TuneStage::PowerVddcSweep);
+
+        // Coarse VDDC step 1: pinned at 270 W, vddc = -25 mV!
+        let TuneAction::RunTrial {
+            stage: TuneStage::PowerVddcSweep,
+            candidate: v1,
+            ..
+        } = sm.next_action()
+        else {
+            panic!("expected VDDC step 1");
+        };
+        assert_eq!(v1.power_limit_w, Some(270));
+        assert_eq!(v1.vddc_offset_mv, Some(-25));
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 395.0,
+            power_w: Some(230.0),
+            temperature_c: Some(57.0),
+            pow_ref_errors: 0,
+        })
+        .unwrap();
+
+        // Coarse VDDC step 2: pinned at 270 W, vddc = -50 mV!
+        let TuneAction::RunTrial {
+            stage: TuneStage::PowerVddcSweep,
+            candidate: v2,
+            ..
+        } = sm.next_action()
+        else {
+            panic!("expected VDDC step 2");
+        };
+        assert_eq!(v2.power_limit_w, Some(270));
+        assert_eq!(v2.vddc_offset_mv, Some(-50));
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 395.0,
+            power_w: Some(218.0),
+            temperature_c: Some(56.0),
+            pow_ref_errors: 0,
+        })
+        .unwrap();
+
+        // Coarse VDDC step 3: -75 mV fails pow_ref -> now transitions to FineSweep with best = (270W, -50mV)!
+        let TuneAction::RunTrial {
+            stage: TuneStage::PowerVddcSweep,
+            candidate: v3,
+            ..
+        } = sm.next_action()
+        else {
+            panic!("expected VDDC step 3");
+        };
+        assert_eq!(v3.power_limit_w, Some(270));
+        assert_eq!(v3.vddc_offset_mv, Some(-75));
+        sm.record_measurement(StepMeasurement {
+            hashrate_hs: 395.0,
+            power_w: Some(210.0),
+            temperature_c: Some(55.0),
+            pow_ref_errors: 1,
+        })
+        .unwrap();
+        assert_eq!(sm.stage(), TuneStage::FineSweep);
+        assert_eq!(sm.best_candidate().power_limit_w, Some(270));
+        assert_eq!(sm.best_candidate().vddc_offset_mv, Some(-50));
     }
 }

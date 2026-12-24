@@ -151,7 +151,9 @@ impl PresetCatalog {
     /// Looks up a profile entry for `(vendor, arch_tag, pci_vendor_device)` and `profile_name`:
     /// 1. Exact key `<vendor>:<arch>:<vvvv>:<dddd>`
     /// 2. PCI vendor:device suffix `*:<vvvv>:<dddd>`
-    /// 3. Vendor+arch prefix `<vendor>:<arch>:*`
+    /// 3. Generic arch fallback (`<vendor>:<arch>:*`, `<vendor>:<arch>:default`,
+    ///    `<vendor>:<arch>:generic`, or `<vendor>:<arch>`), falling back to a non-specialized
+    ///    consumer `<vendor>:<arch>:*` entry while skipping mining-only SKUs (e.g. `CMP`).
     pub fn lookup(
         &self,
         vendor: DeviceVendor,
@@ -185,17 +187,59 @@ impl PresetCatalog {
             }
         }
 
+        // Tier-3a: Prefer explicit generic architecture fallback entries first.
+        for generic_key in [
+            format!("{vstr}:{arch_lower}:*"),
+            format!("{vstr}:{arch_lower}:default"),
+            format!("{vstr}:{arch_lower}:generic"),
+            format!("{vstr}:{arch_lower}"),
+        ] {
+            if let Some((stored_key, map)) = self.profiles.get_key_value(&generic_key) {
+                if let Some(entry) = map.get(profile_name) {
+                    return Some((stored_key.as_str(), entry));
+                }
+            }
+        }
+
+        // Tier-3b: Fallback to another SKU sharing `<vendor>:<arch>:` ONLY if it is not a
+        // specialized mining-only card (e.g. CMP / BC-250 / P106), preventing mining-only
+        // profiles from wildcard-matching onto consumer GPUs.
         let arch_prefix = format!("{vstr}:{arch_lower}:");
         for (key, map) in &self.profiles {
             if key.starts_with(&arch_prefix) {
                 if let Some(entry) = map.get(profile_name) {
-                    return Some((key.as_str(), entry));
+                    if !is_specialized_mining_preset(key, entry) {
+                        return Some((key.as_str(), entry));
+                    }
                 }
             }
         }
 
         None
     }
+}
+
+/// Returns `true` if a preset entry targets a specialized mining-only SKU (such as NVIDIA CMP,
+/// P102/P104/P106, or AMD BC-160/BC-250) that must NOT wildcard-match onto consumer GPUs.
+fn is_specialized_mining_preset(key: &str, entry: &PresetEntry) -> bool {
+    let has_mining_token = |text: &str| {
+        let upper = text.to_ascii_uppercase();
+        if upper.contains("BC-250") || upper.contains("BC-160") || upper.contains("BC250") || upper.contains("BC160") {
+            return true;
+        }
+        upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| {
+                tok == "CMP"
+                    || tok == "P102"
+                    || tok == "P104"
+                    || tok == "P106"
+                    || tok
+                        .strip_prefix("CMP")
+                        .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            })
+    };
+    has_mining_token(key) || entry.label.as_deref().is_some_and(has_mining_token)
 }
 
 fn system_presets_path() -> Option<PathBuf> {
@@ -438,12 +482,22 @@ pub fn resolve_oc_plans(
         // 3. Matching local Tier 2 tuned profile when no explicit `--oc-profile` override is set.
         if global_oc_profile.is_none() {
             if let Some((ref path, ref tuned_spec)) = dev.tier2_tuned {
-                tuned_spec.validate()?;
+                let mut spec = tuned_spec.clone();
+                // Preserve manual fan overrides (--gpu-fan / --gpu-fan-target), matching Tier-1 presets.
+                if let Some(ref manual) = dev.manual_override {
+                    if manual.fan_pct.is_some() {
+                        spec.fan_pct = manual.fan_pct;
+                    }
+                    if manual.fan_target_c.is_some() {
+                        spec.fan_target_c = manual.fan_target_c;
+                    }
+                }
+                spec.validate()?;
                 plans.push(ResolvedGpuOcPlan {
                     gpu_id: dev.gpu_id,
                     pci_bus_id: dev.pci_bus_id.clone(),
                     source: OcPlanSource::Tier2Tuned(path.clone()),
-                    spec: tuned_spec.clone(),
+                    spec,
                 });
                 continue;
             }
@@ -489,6 +543,7 @@ fn resolve_preset_for_device(
                 spec.fan_target_c = manual.fan_target_c;
             }
         }
+        spec.validate()?;
         Ok(ResolvedGpuOcPlan {
             gpu_id: dev.gpu_id,
             pci_bus_id: dev.pci_bus_id.clone(),
@@ -661,5 +716,100 @@ mod tests {
         assert!(table.contains("0000:09:00.0"));
         assert!(table.contains("manual"));
         assert!(table.contains("balanced"));
+    }
+
+    #[test]
+    fn tier2_tuned_profile_preserves_manual_fan_overrides() {
+        let cat = PresetCatalog::embedded().unwrap();
+        let tuned_path = PathBuf::from("/var/lib/tominer/tuned/amd_1002_73df_0000_09_00.0.toml");
+        let tuned_spec = GpuOcSpec {
+            lcore_mhz: Some(2200),
+            lmem_mhz: Some(500),
+            vddc_offset_mv: Some(-80),
+            power_limit: Some(PowerLimit::Watts(175)),
+            fan_pct: None,
+            fan_target_c: Some(65),
+            ..Default::default()
+        };
+        let devs = vec![PresetTargetDevice {
+            gpu_id: 0,
+            pci_bus_id: PciBusId::parse("09:00.0").unwrap(),
+            vendor: DeviceVendor::Amd,
+            arch_tag: "gfx1031".into(),
+            pci_vendor_device: (0x1002, 0x73df),
+            manual_override: Some(GpuOcSpec {
+                fan_pct: Some(72),
+                fan_target_c: Some(58),
+                ..Default::default()
+            }),
+            per_gpu_oc_profile: None,
+            tier2_tuned: Some((tuned_path.clone(), tuned_spec)),
+        }];
+
+        let plans = resolve_oc_plans(&devs, &cat, None).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].source, OcPlanSource::Tier2Tuned(tuned_path));
+        assert_eq!(plans[0].spec.lcore_mhz, Some(2200));
+        assert_eq!(plans[0].spec.fan_pct, Some(72));
+        assert_eq!(plans[0].spec.fan_target_c, Some(58));
+    }
+
+    #[test]
+    fn tier3_wildcard_fallback_skips_cmp_mining_cards_and_prefers_generic_arch_key() {
+        // 1. Embedded catalog has only CMP 30HX / CMP 50HX for nvidia:sm_75 -> consumer RTX 2060
+        // SUPER (10de:1f06) must NOT wildcard-match onto a CMP mining-only profile!
+        let embedded = PresetCatalog::embedded().unwrap();
+        assert!(
+            embedded
+                .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x1f06), "eco")
+                .is_none(),
+            "consumer Turing GPU must not wildcard-match onto CMP mining presets"
+        );
+        // Exact CMP 30HX / 50HX PCI lookups still match via Tier 1.
+        assert!(embedded
+            .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x2189), "eco")
+            .is_some());
+        assert!(embedded
+            .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x1e09), "eco")
+            .is_some());
+
+        // 2. When a catalog contains both a CMP entry (alphabetically first) and a consumer GPU
+        // or generic fallback key, Tier-3 skips CMP and prefers generic arch fallback first.
+        let custom = PresetCatalog::parse_toml(
+            r#"
+schema_version = 1
+[meta]
+catalog_id = "test-tier3"
+
+[profiles."nvidia:sm_86:10de:20b5".eco]
+label = "CMP 170HX Eco"
+lcore_mhz = 1100
+
+[profiles."nvidia:sm_86:10de:2206".eco]
+label = "RTX 3080 Eco"
+lcore_mhz = 1650
+
+[profiles."nvidia:sm_89:*".eco]
+label = "Ada Generic Eco"
+lcore_mhz = 2000
+
+[profiles."nvidia:sm_89:10de:2704".eco]
+label = "RTX 4080 Eco"
+lcore_mhz = 2100
+"#,
+        )
+        .unwrap();
+
+        let (k86, e86) = custom
+            .lookup(DeviceVendor::Nvidia, "sm_86", (0x10de, 0x2484), "eco")
+            .unwrap();
+        assert_eq!(k86, "nvidia:sm_86:10de:2206");
+        assert_eq!(e86.lcore_mhz, Some(1650));
+
+        let (k89, e89) = custom
+            .lookup(DeviceVendor::Nvidia, "sm_89", (0x10de, 0x2684), "eco")
+            .unwrap();
+        assert_eq!(k89, "nvidia:sm_89:*");
+        assert_eq!(e89.lcore_mhz, Some(2000));
     }
 }

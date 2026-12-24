@@ -301,8 +301,10 @@ fn enforces_handshake_pinning_repeat_handshake_rollback_and_state_dir_persistenc
         },
         OcHelperRequest::RollbackDevice {
             pci_bus_id: pci0.clone(),
+            baseline: None,
         },
         OcHelperRequest::RollbackAll,
+        OcHelperRequest::KeepOnDisconnect,
     ] {
         write_helper_frame(&mut raw_stream, &pre_req).unwrap();
         let resp: OcHelperResponse = read_helper_frame(&mut raw_stream).unwrap();
@@ -744,6 +746,365 @@ fn slow_trickle_frame_cannot_defeat_dead_man_lease_rollback() {
     assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci]);
 
     drop(raw_stream);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn keep_on_disconnect_retains_applied_oc_on_clean_exit_while_timeout_still_rolls_back() {
+    use tominer_hwmon::OcController;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("oc-keep.sock");
+    let state_dir = dir.path().join("state");
+    let pci0 = PciBusId::parse("09:00.0").unwrap();
+    let pin0 = DevicePin {
+        pci_bus_id: pci0.clone(),
+        uuid: Some("AMD-KEEP-UUID".into()),
+    };
+    let backend = Arc::new(MockOcBackend::with_devices([pin0.clone()]));
+
+    let config = OcHelperConfig {
+        socket_path: sock_path.clone(),
+        allow_uids: vec![current_euid()],
+        lease_duration: Duration::from_millis(250),
+        state_dir: Some(state_dir.clone()),
+        ..Default::default()
+    };
+    let server = OcHelperServer::bind(config, backend.clone()).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server.run_until(&shutdown_srv);
+    });
+
+    // 1. Clean `--no-reset-on-exit` / `tune --apply` flow: apply OC, set_no_reset_on_exit(true),
+    // call rollback_for_exit(true), then drop controller + client -> ZERO hardware rollback!
+    {
+        let client = Arc::new(OcHelperClient::connect(&sock_path, vec![pin0.clone()]).unwrap());
+        let mut ctrl = OcController::with_state_dir(client, &state_dir);
+        ctrl.set_no_reset_on_exit(true);
+        let res = ctrl
+            .apply_pinned(
+                &pin0,
+                &GpuOcSpec {
+                    lcore_mhz: Some(2150),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(res.status, OcApplyStatus::Applied);
+        let rb_res = ctrl.rollback_for_exit(true);
+        assert!(rb_res.is_empty());
+    }
+
+    // Wait longer than lease_duration to prove clean KeepOnDisconnect does NOT trigger rollback.
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        backend.rolled_back.lock().unwrap().is_empty(),
+        "clean KeepOnDisconnect must retain applied OC without rollback"
+    );
+
+    // 2. If a client calls KeepOnDisconnect but hangs without disconnecting until lease expires,
+    // dead-man timeout MUST STILL roll back!
+    let client2 = OcHelperClient::connect(&sock_path, vec![pin0.clone()]).unwrap();
+    let dummy_base = backend.capture_baseline(&pin0).unwrap();
+    client2
+        .apply_oc(
+            &pin0,
+            &dummy_base,
+            &GpuOcSpec {
+                lcore_mhz: Some(2200),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    client2.keep_on_disconnect().unwrap();
+
+    let t0 = Instant::now();
+    let mut rolled_back = false;
+    while t0.elapsed() < Duration::from_millis(900) {
+        if !backend.rolled_back.lock().unwrap().is_empty() {
+            rolled_back = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        rolled_back,
+        "hung client exceeding lease timeout must still roll back even after KeepOnDisconnect"
+    );
+    assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0.clone()]);
+
+    drop(client2);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+    // Server drop must not roll back client1's cleanly committed persistent OC (only client2's timeout rollback).
+    assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0]);
+}
+
+#[test]
+fn gpu_reset_oc_over_helper_socket_recovers_persisted_baseline_after_crash() {
+    use tominer_hwmon::{OcController, OC_BASELINE_FILENAME};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("oc-recover.sock");
+    let helper_state_dir = dir.path().join("helper-state");
+    let miner_state_dir = dir.path().join("miner-state");
+
+    let pci0 = PciBusId::parse("09:00.0").unwrap();
+    let pin0 = DevicePin {
+        pci_bus_id: pci0.clone(),
+        uuid: Some("AMD-RECOVER-UUID".into()),
+    };
+    let backend = Arc::new(MockOcBackend::with_devices([pin0.clone()]));
+
+    // Simulate a previous crashed session that persisted oc-baseline.json in helper_state_dir
+    // without rolling back!
+    {
+        let mut crashed_ctrl = OcController::with_state_dir(backend.clone(), &helper_state_dir);
+        crashed_ctrl
+            .apply_pinned(
+                &pin0,
+                &GpuOcSpec {
+                    lcore_mhz: Some(2150),
+                    lmem_mhz: Some(500),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        std::mem::forget(crashed_ctrl);
+    }
+    assert!(helper_state_dir.join(OC_BASELINE_FILENAME).exists());
+    assert!(backend.rolled_back.lock().unwrap().is_empty());
+
+    // Start a FRESH helper server pointing at helper_state_dir (post-crash restart).
+    let config = OcHelperConfig {
+        socket_path: sock_path.clone(),
+        allow_uids: vec![current_euid()],
+        lease_duration: Duration::from_secs(5),
+        state_dir: Some(helper_state_dir.clone()),
+        ..Default::default()
+    };
+    let server = OcHelperServer::bind(config, backend.clone()).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server.run_until(&shutdown_srv);
+    });
+
+    // Fresh miner connects with `--gpu-reset-oc --oc-helper-socket` (even with empty miner_state_dir!).
+    let client = OcHelperClient::connect(&sock_path, vec![pin0.clone()]).unwrap();
+    let restored = OcController::recover_from_state_dir(&client, &miner_state_dir).unwrap();
+    assert_eq!(restored, 1, "must recover persisted helper baseline on hardware");
+    assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0.clone()]);
+    assert!(
+        !helper_state_dir.join(OC_BASELINE_FILENAME).exists(),
+        "helper baseline file must be removed after confirmed hardware rollback"
+    );
+
+    // Also verify miner-only baseline file recovery (when helper has no state_dir entry).
+    backend.rolled_back.lock().unwrap().clear();
+    {
+        let mut crashed_miner = OcController::with_state_dir(backend.clone(), &miner_state_dir);
+        crashed_miner
+            .apply_pinned(
+                &pin0,
+                &GpuOcSpec {
+                    lcore_mhz: Some(2200),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        std::mem::forget(crashed_miner);
+    }
+    assert!(miner_state_dir.join(OC_BASELINE_FILENAME).exists());
+    let restored2 = OcController::recover_from_state_dir(&client, &miner_state_dir).unwrap();
+    assert_eq!(restored2, 1, "must restore miner-side persisted baseline through helper");
+    assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0]);
+    assert!(!miner_state_dir.join(OC_BASELINE_FILENAME).exists());
+
+    drop(client);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn concurrent_clients_do_not_block_each_other_and_cap_enforces_max_concurrent_clients() {
+    use tominer_oc_helper::server::MAX_CONCURRENT_CLIENTS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("oc-concurrent.sock");
+    let pci0 = PciBusId::parse("01:00.0").unwrap();
+    let pci1 = PciBusId::parse("09:00.0").unwrap();
+    let pin0 = DevicePin {
+        pci_bus_id: pci0.clone(),
+        uuid: Some("GPU-0".into()),
+    };
+    let pin1 = DevicePin {
+        pci_bus_id: pci1.clone(),
+        uuid: Some("GPU-1".into()),
+    };
+    let backend = Arc::new(MockOcBackend::with_devices([pin0.clone(), pin1.clone()]));
+
+    let config = OcHelperConfig {
+        socket_path: sock_path.clone(),
+        allow_uids: vec![current_euid()],
+        lease_duration: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let server = OcHelperServer::bind(config, backend.clone()).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server.run_until(&shutdown_srv);
+    });
+
+    // Connect client 1 and hold it open while client 2 performs full apply + snapshot concurrently!
+    let client1 = OcHelperClient::connect(&sock_path, vec![pin0.clone()]).unwrap();
+    let dummy0 = backend.capture_baseline(&pin0).unwrap();
+    client1
+        .apply_oc(
+            &pin0,
+            &dummy0,
+            &GpuOcSpec {
+                lcore_mhz: Some(2100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let client2 = OcHelperClient::connect(&sock_path, vec![pin1.clone()]).unwrap();
+    let dummy1 = backend.capture_baseline(&pin1).unwrap();
+    let res2 = client2
+        .apply_oc(
+            &pin1,
+            &dummy1,
+            &GpuOcSpec {
+                lcore_mhz: Some(2300),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(res2.status, OcApplyStatus::Applied);
+
+    // Dropping client1 rolls back ONLY pci0 without touching client2's pci1!
+    drop(client1);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(500) {
+        if !backend.rolled_back.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*backend.rolled_back.lock().unwrap(), vec![pci0]);
+    // client2 is still alive and serving requests cleanly!
+    client2.send_heartbeat().unwrap();
+
+    // Fill remaining slots up to MAX_CONCURRENT_CLIENTS; the (MAX + 1)-th client must be rejected!
+    let mut holders = vec![client2];
+    while holders.len() < MAX_CONCURRENT_CLIENTS {
+        holders.push(OcHelperClient::connect(&sock_path, vec![pin1.clone()]).unwrap());
+    }
+    let extra = OcHelperClient::connect_with_timeout(
+        &sock_path,
+        vec![pin1],
+        Duration::from_millis(300),
+    );
+    assert!(
+        extra.is_err(),
+        "connection beyond MAX_CONCURRENT_CLIENTS ({MAX_CONCURRENT_CLIENTS}) must be rejected"
+    );
+
+    drop(holders);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[test]
+fn unix_socket_bind_rejects_group_writable_intermediate_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let group_w_ancestor = dir.path().join("group_writable_ancestor");
+    let safe_leaf = group_w_ancestor.join("safe_leaf");
+    std::fs::create_dir_all(&safe_leaf).unwrap();
+    std::fs::set_permissions(&safe_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&group_w_ancestor, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+    let pci0 = PciBusId::parse("09:00.0").unwrap();
+    let backend = Arc::new(MockOcBackend::with_devices([DevicePin {
+        pci_bus_id: pci0,
+        uuid: Some("AMD-ANC".into()),
+    }]));
+
+    let err = OcHelperServer::bind(
+        OcHelperConfig {
+            socket_path: safe_leaf.join("oc.sock"),
+            allow_uids: vec![current_euid()],
+            ..Default::default()
+        },
+        backend,
+    )
+    .err()
+    .expect("group-writable intermediate ancestor must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("group- or world-writable"),
+        "unexpected error for group-writable intermediate ancestor: {msg}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_peercred_authorizes_supplementary_group_member() {
+    // Discover a real supplementary GID belonging to the current process that differs from egid.
+    let egid = unsafe {
+        // SAFETY: `libc::getegid()` is always safe to call and has no preconditions.
+        libc::getegid()
+    };
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let supp_gid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Groups:"))
+        .and_then(|rest| {
+            rest.split_whitespace()
+                .filter_map(|s| s.parse::<u32>().ok())
+                .find(|&g| g != egid)
+        });
+    let Some(supp_gid) = supp_gid else {
+        eprintln!("skipping supplementary group test: process has no supplementary gid != egid");
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("oc-supp-gid.sock");
+    let pci0 = PciBusId::parse("09:00.0").unwrap();
+    let pin0 = DevicePin {
+        pci_bus_id: pci0,
+        uuid: Some("AMD-SUPP-GID".into()),
+    };
+    let backend = Arc::new(MockOcBackend::with_devices([pin0.clone()]));
+
+    // Authorize ONLY the supplementary GID (not our UID, not our primary GID)!
+    let config = OcHelperConfig {
+        socket_path: sock_path.clone(),
+        allow_uids: Vec::new(),
+        allow_gids: vec![supp_gid],
+        lease_duration: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let server = OcHelperServer::bind(config, backend).unwrap();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        server.run_until(&shutdown_srv);
+    });
+
+    let client = OcHelperClient::connect(&sock_path, vec![pin0]).unwrap();
+    client.send_heartbeat().unwrap();
+
+    drop(client);
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }

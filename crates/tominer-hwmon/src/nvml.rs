@@ -18,6 +18,7 @@ pub type NvmlReturn = c_uint;
 pub type NvmlDevice = *mut c_void;
 
 pub const NVML_SUCCESS: NvmlReturn = 0;
+pub const NVML_ERROR_INVALID_ARGUMENT: NvmlReturn = 2;
 pub const NVML_ERROR_NOT_SUPPORTED: NvmlReturn = 3;
 pub const NVML_ERROR_NO_PERMISSION: NvmlReturn = 4;
 
@@ -696,6 +697,11 @@ impl NvmlBackend {
     }
 
     /// Attempts public `nvmlDeviceSetMemoryLockedClocks` and verifies observed `NVML_CLOCK_MEM`.
+    ///
+    /// Tries the exact lock `(mhz, mhz)` first, falling back to the sanctioned NVML ceiling range
+    /// `(0, mhz)` if the driver returns `NVML_ERROR_INVALID_ARGUMENT` (e.g. when exact `min == max`
+    /// is outside the card's discrete memory clock step table). Briefly polls `NVML_CLOCK_MEM` to
+    /// let the GPU finish transitioning P-states before reporting [`NvmlError::LockVerifyMismatch`].
     pub fn set_memory_locked_clocks_public(
         &self,
         pci: &PciBusId,
@@ -719,25 +725,45 @@ impl NvmlBackend {
             .syms
             .set_mem_locked_clocks
             .ok_or(NvmlError::NotSupported)?;
-        let rc = unsafe {
+        let mut rc = unsafe {
             // SAFETY: `handle` is valid and `mhz` bounds are passed by value.
             set_fn(handle, mhz, mhz)
         };
+        if rc == NVML_ERROR_INVALID_ARGUMENT {
+            rc = unsafe {
+                // SAFETY: `handle` is valid; `(0, mhz)` is the sanctioned NVML ceiling form.
+                set_fn(handle, 0, mhz)
+            };
+        }
         map_nvml_rc("nvmlDeviceSetMemoryLockedClocks", rc)?;
 
         if let Some(get_clk) = self.syms.device_get_clock_info {
-            let mut observed = 0u32;
-            let rc = unsafe {
-                // SAFETY: `handle` is valid and `observed` is stack storage.
-                get_clk(handle, NVML_CLOCK_MEM, &mut observed)
-            };
-            if rc == NVML_SUCCESS && (mhz == 405 || mhz == 810) && observed > mhz + 150 {
-                return Err(NvmlError::LockVerifyMismatch {
-                    expected: mhz,
-                    observed,
-                });
+            let mut last_observed: Option<u32> = None;
+            let max_attempts = if mhz == 405 || mhz == 810 { 5 } else { 1 };
+            for attempt in 0..max_attempts {
+                let mut observed = 0u32;
+                let clk_rc = unsafe {
+                    // SAFETY: `handle` is valid and `observed` is stack storage.
+                    get_clk(handle, NVML_CLOCK_MEM, &mut observed)
+                };
+                if clk_rc != NVML_SUCCESS {
+                    break;
+                }
+                last_observed = Some(observed);
+                if !(mhz == 405 || mhz == 810) || observed <= mhz + 150 {
+                    return Ok(observed);
+                }
+                if attempt + 1 < max_attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
             }
-            if rc == NVML_SUCCESS {
+            if let Some(observed) = last_observed {
+                if (mhz == 405 || mhz == 810) && observed > mhz + 150 {
+                    return Err(NvmlError::LockVerifyMismatch {
+                        expected: mhz,
+                        observed,
+                    });
+                }
                 return Ok(observed);
             }
         }

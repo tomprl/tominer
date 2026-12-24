@@ -11,16 +11,19 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tominer_core::types::PciBusId;
 use tominer_hwmon::{
-    write_helper_frame, DevicePin, GpuBaselineSnapshot, GpuOcSpec, HelperFrameReader, OcBackend,
-    OcController, OcError, OcHelperRequest, OcHelperResponse, DEFAULT_MAX_FRAME_READ_DURATION,
-    HELPER_IPC_PROTOCOL_VERSION,
+    write_helper_frame, DevicePin, GpuBaselineSnapshot, GpuOcSpec, HelperFrameReader,
+    OcApplyStatus, OcBackend, OcController, OcError, OcHelperRequest, OcHelperResponse,
+    DEFAULT_MAX_FRAME_READ_DURATION, HELPER_IPC_PROTOCOL_VERSION,
 };
+
+/// Maximum number of concurrent authenticated IPC client sessions served simultaneously.
+pub const MAX_CONCURRENT_CLIENTS: usize = 8;
 
 /// Maximum poll slice for read timeouts so shutdown signals are observed promptly
 /// even when `lease_duration` is long.
@@ -30,9 +33,107 @@ const READ_POLL_SLICE: Duration = Duration::from_millis(200);
 /// byte arrives (further clamped to `lease_duration`).
 const MAX_FRAME_READ_DURATION: Duration = DEFAULT_MAX_FRAME_READ_DURATION;
 
+struct ActiveClientGuard {
+    counter: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
+fn try_acquire_client_slot(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < MAX_CONCURRENT_CLIENTS {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
+fn reap_finished_workers<'scope>(
+    workers: &mut Vec<(Arc<AtomicBool>, std::thread::ScopedJoinHandle<'scope, ()>)>,
+) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].0.load(Ordering::Acquire) {
+            let (_, handle) = workers.swap_remove(i);
+            let _ = handle.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Shared synchronized OC controller and per-GPU session ownership table across concurrent
+/// `tominer-oc-helper` client connections.
+struct SharedOcState {
+    controller: OcController,
+    baselines: BTreeMap<PciBusId, GpuBaselineSnapshot>,
+    current_specs: BTreeMap<PciBusId, GpuOcSpec>,
+    /// Maps actively mutated PCI bus ID -> owning live `session_id`.
+    /// Persisted crash-recovery baselines loaded from `state_dir` have no owner entry until
+    /// claimed or rolled back.
+    owners: BTreeMap<PciBusId, u64>,
+}
+
+impl SharedOcState {
+    fn new(backend: Arc<dyn OcBackend>, state_dir: Option<&Path>) -> Self {
+        let mut controller = match state_dir {
+            Some(dir) => OcController::with_state_dir(backend, dir),
+            None => OcController::new(backend),
+        };
+        let mut baselines = BTreeMap::new();
+        match controller.load_persisted_baselines() {
+            Ok(loaded) if loaded > 0 => {
+                for pci in controller.baseline_pcis() {
+                    if let Some(snap) = controller.baseline(&pci).cloned() {
+                        baselines.insert(pci, snap);
+                    }
+                }
+                tracing::info!(
+                    loaded,
+                    "loaded persisted OC baselines from helper state_dir for crash recovery"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "failed to load persisted OC baselines from helper state_dir"
+                );
+            }
+        }
+        Self {
+            controller,
+            baselines,
+            current_specs: BTreeMap::new(),
+            owners: BTreeMap::new(),
+        }
+    }
+
+    fn reload_persisted_baselines(&mut self) {
+        if let Ok(loaded) = self.controller.load_persisted_baselines() {
+            if loaded > 0 {
+                for pci in self.controller.baseline_pcis() {
+                    if let Some(snap) = self.controller.baseline(&pci).cloned() {
+                        self.baselines.entry(pci).or_insert(snap);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Shared bounded frame-read session loop used by both Unix domain socket and Windows Named Pipe
-/// transports, enforcing total per-frame deadlines, dead-man lease expiry, and prompt shutdown
-/// rollback even against slow 1-byte trickle clients.
+/// transports, enforcing total per-frame deadlines, dead-man lease expiry, prompt shutdown
+/// rollback even against slow 1-byte trickle clients, and clean persistent-apply retention when
+/// the client explicitly acknowledged [`OcHelperRequest::KeepOnDisconnect`].
 fn run_bounded_session_loop<S, FSet>(
     stream: &mut S,
     session: &mut SessionState,
@@ -46,6 +147,7 @@ fn run_bounded_session_loop<S, FSet>(
     let max_frame_duration = lease_duration.min(MAX_FRAME_READ_DURATION);
     let mut frame_reader = HelperFrameReader::new();
     let mut last_activity = Instant::now();
+    let mut clean_eof = false;
 
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -72,6 +174,12 @@ fn run_bounded_session_loop<S, FSet>(
             }
             Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
                 tracing::info!("shutdown requested during frame read; rolling back active OC");
+                break;
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::UnexpectedEof && !frame_reader.has_partial_frame() =>
+            {
+                clean_eof = true;
                 break;
             }
             Err(e)
@@ -111,7 +219,15 @@ fn run_bounded_session_loop<S, FSet>(
         }
     }
 
-    session.rollback_all();
+    if clean_eof && session.keep_on_disconnect {
+        tracing::info!(
+            session_id = session.session_id,
+            "client disconnected cleanly after KeepOnDisconnect; retaining applied OC"
+        );
+        session.commit_persistent_owned();
+    } else {
+        session.rollback_owned();
+    }
 }
 
 /// Maximum bounded write timeout for IPC responses so a stalled peer cannot wedge
@@ -119,27 +235,24 @@ fn run_bounded_session_loop<S, FSet>(
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SessionState {
-    backend: Arc<dyn OcBackend>,
-    controller: OcController,
+    session_id: u64,
+    shared: Arc<Mutex<SharedOcState>>,
     handshaked: bool,
+    keep_on_disconnect: bool,
     pinned_devices: BTreeMap<PciBusId, DevicePin>,
-    baselines: BTreeMap<PciBusId, GpuBaselineSnapshot>,
-    current_specs: BTreeMap<PciBusId, GpuOcSpec>,
 }
 
 impl SessionState {
-    fn new(backend: Arc<dyn OcBackend>, state_dir: Option<&Path>) -> Self {
-        let controller = match state_dir {
-            Some(dir) => OcController::with_state_dir(Arc::clone(&backend), dir),
-            None => OcController::new(Arc::clone(&backend)),
-        };
+    fn new(session_id: u64, shared: Arc<Mutex<SharedOcState>>) -> Self {
+        if let Ok(mut guard) = shared.lock() {
+            guard.reload_persisted_baselines();
+        }
         Self {
-            backend,
-            controller,
+            session_id,
+            shared,
             handshaked: false,
+            keep_on_disconnect: false,
             pinned_devices: BTreeMap::new(),
-            baselines: BTreeMap::new(),
-            current_specs: BTreeMap::new(),
         }
     }
 
@@ -160,9 +273,11 @@ impl SessionState {
                 }
                 if self.handshaked {
                     tracing::warn!(
+                        session_id = self.session_id,
                         "repeat Handshake received on active session; rolling back active OC before repinning"
                     );
-                    self.rollback_all();
+                    self.rollback_owned();
+                    self.keep_on_disconnect = false;
                 }
                 self.handshaked = true;
                 self.pinned_devices.clear();
@@ -170,6 +285,7 @@ impl SessionState {
                     self.pinned_devices.insert(pin.pci_bus_id.clone(), pin);
                 }
                 tracing::info!(
+                    session_id = self.session_id,
                     miner_pid,
                     pinned_count = self.pinned_devices.len(),
                     "oc-helper handshake complete"
@@ -180,6 +296,16 @@ impl SessionState {
                 }
             }
             OcHelperRequest::Heartbeat => OcHelperResponse::HeartbeatAck,
+            OcHelperRequest::KeepOnDisconnect => {
+                if !self.handshaked {
+                    return OcHelperResponse::Error {
+                        code: "not_handshaked".into(),
+                        message: "handshake required before KeepOnDisconnect".into(),
+                    };
+                }
+                self.keep_on_disconnect = true;
+                OcHelperResponse::KeepOnDisconnectAck
+            }
             OcHelperRequest::ApplyOc {
                 pci_bus_id,
                 uuid,
@@ -198,16 +324,19 @@ impl SessionState {
                     Ok(pin) => pin,
                     Err(e) => return oc_error_response(e),
                 };
-                match self.controller.apply_pinned(&expected_pin, &spec) {
+                self.keep_on_disconnect = false;
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                match shared.controller.apply_pinned(&expected_pin, &spec) {
                     Ok(result) => {
-                        if let Some(baseline) = self.controller.baseline(&pci_bus_id).cloned() {
-                            self.baselines.insert(pci_bus_id.clone(), baseline);
-                        } else if !self.baselines.contains_key(&pci_bus_id) {
-                            if let Ok(baseline) = self.backend.capture_baseline(&expected_pin) {
-                                self.baselines.insert(pci_bus_id.clone(), baseline);
+                        if result.status == OcApplyStatus::Applied {
+                            if let Some(baseline) =
+                                shared.controller.baseline(&pci_bus_id).cloned()
+                            {
+                                shared.baselines.insert(pci_bus_id.clone(), baseline);
                             }
+                            shared.current_specs.insert(pci_bus_id.clone(), spec);
+                            shared.owners.insert(pci_bus_id, self.session_id);
                         }
-                        self.current_specs.insert(pci_bus_id, spec);
                         OcHelperResponse::OcApplied { result }
                     }
                     Err(e) => oc_error_response(e),
@@ -232,16 +361,19 @@ impl SessionState {
                     Ok(pin) => pin,
                     Err(e) => return oc_error_response(e),
                 };
-                match self.controller.set_fan_duty_pinned(&expected_pin, duty_pct) {
+                self.keep_on_disconnect = false;
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                match shared.controller.set_fan_duty_pinned(&expected_pin, duty_pct) {
                     Ok(()) => {
-                        if let Some(baseline) = self.controller.baseline(&pci_bus_id).cloned() {
-                            self.baselines.insert(pci_bus_id.clone(), baseline);
-                        } else if !self.baselines.contains_key(&pci_bus_id) {
-                            if let Ok(baseline) = self.backend.capture_baseline(&expected_pin) {
-                                self.baselines.insert(pci_bus_id.clone(), baseline);
-                            }
+                        if let Some(baseline) = shared.controller.baseline(&pci_bus_id).cloned() {
+                            shared.baselines.insert(pci_bus_id.clone(), baseline);
                         }
-                        self.current_specs.entry(pci_bus_id).or_default().fan_pct = Some(duty_pct);
+                        shared
+                            .current_specs
+                            .entry(pci_bus_id.clone())
+                            .or_default()
+                            .fan_pct = Some(duty_pct);
+                        shared.owners.insert(pci_bus_id, self.session_id);
                         OcHelperResponse::FanSet
                     }
                     Err(e) => oc_error_response(e),
@@ -254,31 +386,64 @@ impl SessionState {
                         message: "handshake required before QuerySnapshot".into(),
                     };
                 }
-                let baseline = self
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                shared.reload_persisted_baselines();
+                let baseline = shared
                     .controller
                     .baseline(&pci_bus_id)
                     .cloned()
-                    .or_else(|| self.baselines.get(&pci_bus_id).cloned())
+                    .or_else(|| shared.baselines.get(&pci_bus_id).cloned())
                     .map(Box::new);
                 OcHelperResponse::Snapshot {
                     baseline,
-                    current: self.current_specs.get(&pci_bus_id).cloned(),
+                    current: shared.current_specs.get(&pci_bus_id).cloned(),
                 }
             }
-            OcHelperRequest::RollbackDevice { pci_bus_id } => {
+            OcHelperRequest::RollbackDevice {
+                pci_bus_id,
+                baseline,
+            } => {
                 if !self.handshaked {
                     return OcHelperResponse::Error {
                         code: "not_handshaked".into(),
                         message: "handshake required before RollbackDevice".into(),
                     };
                 }
-                match self.controller.rollback_device(&pci_bus_id) {
-                    Ok(()) => {
-                        self.baselines.remove(&pci_bus_id);
-                        self.current_specs.remove(&pci_bus_id);
-                        OcHelperResponse::RolledBack
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.controller.baseline(&pci_bus_id).is_none() {
+                    shared.reload_persisted_baselines();
+                }
+                if shared.controller.baseline(&pci_bus_id).is_some() {
+                    match shared.controller.rollback_device(&pci_bus_id) {
+                        Ok(()) => {
+                            shared.baselines.remove(&pci_bus_id);
+                            shared.current_specs.remove(&pci_bus_id);
+                            shared.owners.remove(&pci_bus_id);
+                            OcHelperResponse::RolledBack
+                        }
+                        Err(e) => oc_error_response(e),
                     }
-                    Err(e) => oc_error_response(e),
+                } else if let Some(provided) = baseline {
+                    if provided.pin.pci_bus_id != pci_bus_id {
+                        return oc_error_response(OcError::Validation(format!(
+                            "rollback baseline PCI {} does not match requested PCI {}",
+                            provided.pin.pci_bus_id, pci_bus_id
+                        )));
+                    }
+                    if let Err(e) = self.resolve_pin(&pci_bus_id, provided.pin.uuid.clone()) {
+                        return oc_error_response(e);
+                    }
+                    match shared.controller.rollback_with_baseline(&provided) {
+                        Ok(()) => {
+                            shared.baselines.remove(&pci_bus_id);
+                            shared.current_specs.remove(&pci_bus_id);
+                            shared.owners.remove(&pci_bus_id);
+                            OcHelperResponse::RolledBack
+                        }
+                        Err(e) => oc_error_response(e),
+                    }
+                } else {
+                    OcHelperResponse::RolledBack
                 }
             }
             OcHelperRequest::RollbackAll => {
@@ -288,15 +453,36 @@ impl SessionState {
                         message: "handshake required before RollbackAll".into(),
                     };
                 }
-                let results = self.controller.rollback_all();
-                self.baselines.clear();
-                self.current_specs.clear();
-                for (_, res) in results {
-                    if let Err(e) = res {
-                        return oc_error_response(e);
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                shared.reload_persisted_baselines();
+                let target_pcis: Vec<PciBusId> = shared
+                    .controller
+                    .baseline_pcis()
+                    .into_iter()
+                    .filter(|pci| match shared.owners.get(pci) {
+                        Some(&owner) => owner == self.session_id,
+                        None => true, // Persisted crash-recovery baselines unowned by any live session.
+                    })
+                    .collect();
+                let mut first_err: Option<OcError> = None;
+                for pci in target_pcis {
+                    match shared.controller.rollback_device(&pci) {
+                        Ok(()) => {
+                            shared.baselines.remove(&pci);
+                            shared.current_specs.remove(&pci);
+                            shared.owners.remove(&pci);
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
                     }
                 }
-                OcHelperResponse::RolledBack
+                match first_err {
+                    Some(e) => oc_error_response(e),
+                    None => OcHelperResponse::RolledBack,
+                }
             }
         }
     }
@@ -327,10 +513,37 @@ impl SessionState {
         })
     }
 
-    fn rollback_all(&mut self) {
-        let _ = self.controller.rollback_all();
-        self.baselines.clear();
-        self.current_specs.clear();
+    fn rollback_owned(&mut self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let owned: Vec<PciBusId> = shared
+            .owners
+            .iter()
+            .filter(|&(_, &owner)| owner == self.session_id)
+            .map(|(pci, _)| pci.clone())
+            .collect();
+        for pci in owned {
+            if shared.controller.rollback_device(&pci).is_ok() {
+                shared.baselines.remove(&pci);
+                shared.current_specs.remove(&pci);
+                shared.owners.remove(&pci);
+            }
+        }
+    }
+
+    fn commit_persistent_owned(&mut self) {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let owned: Vec<PciBusId> = shared
+            .owners
+            .iter()
+            .filter(|&(_, &owner)| owner == self.session_id)
+            .map(|(pci, _)| pci.clone())
+            .collect();
+        for pci in owned {
+            shared.controller.disarm_device(&pci);
+            shared.baselines.remove(&pci);
+            shared.current_specs.remove(&pci);
+            shared.owners.remove(&pci);
+        }
     }
 }
 
@@ -358,13 +571,17 @@ mod unix_impl {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Component, Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use tominer_hwmon::OcBackend;
 
-    use super::{run_bounded_session_loop, SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
+    use super::{
+        reap_finished_workers, run_bounded_session_loop, try_acquire_client_slot,
+        ActiveClientGuard, SessionState, SharedOcState, MAX_CONCURRENT_CLIENTS, READ_POLL_SLICE,
+        WRITE_TIMEOUT,
+    };
     use crate::{OcHelperConfig, OcHelperError};
 
     /// Returns the effective UID of the current process.
@@ -499,11 +716,13 @@ mod unix_impl {
                             ),
                         ));
                     }
-                    if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+                    let is_root_sticky_tmp =
+                        uid == 0 && (mode & 0o1000) != 0 && (mode & 0o002) != 0;
+                    if (mode & 0o022) != 0 && !is_root_sticky_tmp {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             format!(
-                                "refusing world-writable non-sticky ancestor '{}' (mode={mode:04o})",
+                                "refusing group- or world-writable ancestor '{}' (mode={mode:04o})",
                                 prefix.display()
                             ),
                         ));
@@ -574,10 +793,113 @@ mod unix_impl {
         Ok((dir_fd, socket_name))
     }
 
-    /// Synchronous Unix-socket server hosting an [`OcController`] for `tominer`.
+    /// Parses supplementary groups from Linux `/proc/<pid>/status` after verifying that the
+    /// process's effective UID and effective GID match the `SO_PEERCRED` credentials (mitigating
+    /// PID-reuse TOCTOU).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn parse_proc_status_groups(
+        status: &str,
+        expected_uid: u32,
+        expected_gid: u32,
+    ) -> Option<Vec<u32>> {
+        let mut proc_euid: Option<u32> = None;
+        let mut proc_egid: Option<u32> = None;
+        let mut groups: Option<Vec<u32>> = None;
+
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                proc_euid = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("Gid:") {
+                proc_egid = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("Groups:") {
+                let parsed: Vec<u32> = rest
+                    .split_whitespace()
+                    .filter_map(|tok| tok.parse::<u32>().ok())
+                    .collect();
+                groups = Some(parsed);
+            }
+        }
+
+        if proc_euid != Some(expected_uid) || proc_egid != Some(expected_gid) {
+            return None;
+        }
+        groups
+    }
+
+    /// Queries configured supplementary groups for `(uid, primary_gid)` via `getpwuid_r` +
+    /// `getgrouplist` as a fallback when `/proc/<pid>/status` is unreadable (e.g. `hidepid=2`).
+    #[cfg(target_os = "linux")]
+    fn lookup_nss_supplementary_groups(uid: u32, primary_gid: u32) -> Option<Vec<u32>> {
+        const MAX_GROUPS: usize = 1024;
+        let mut pwd: libc::passwd = unsafe {
+            // SAFETY: `libc::passwd` is a plain C struct; zero-init is valid before `getpwuid_r`.
+            std::mem::zeroed()
+        };
+        let mut str_buf = vec![0u8; 4096];
+        let mut res_ptr: *mut libc::passwd = std::ptr::null_mut();
+
+        loop {
+            let rc = unsafe {
+                // SAFETY: `pwd`, `str_buf`, and `res_ptr` are valid writable buffers matching `str_buf.len()`.
+                libc::getpwuid_r(
+                    uid as libc::uid_t,
+                    &mut pwd,
+                    str_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    str_buf.len(),
+                    &mut res_ptr,
+                )
+            };
+            if rc == libc::ERANGE && str_buf.len() < 65_536 {
+                str_buf.resize(str_buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || res_ptr.is_null() || pwd.pw_name.is_null() {
+                return None;
+            }
+            break;
+        }
+
+        let mut ngroups: libc::c_int = 64;
+        let mut groups: Vec<libc::gid_t> = vec![0; ngroups as usize];
+        let rc = unsafe {
+            // SAFETY: `pwd.pw_name` is a NUL-terminated string backed by `str_buf`; `groups` has
+            // capacity `ngroups` elements.
+            libc::getgrouplist(
+                pwd.pw_name,
+                primary_gid as libc::gid_t,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc == -1 {
+            let needed = usize::try_from(ngroups).ok()?.min(MAX_GROUPS);
+            if needed == 0 {
+                return Some(Vec::new());
+            }
+            ngroups = needed as libc::c_int;
+            groups.resize(needed, 0);
+            let rc2 = unsafe {
+                // SAFETY: `groups` was resized to `needed == ngroups`.
+                libc::getgrouplist(
+                    pwd.pw_name,
+                    primary_gid as libc::gid_t,
+                    groups.as_mut_ptr(),
+                    &mut ngroups,
+                )
+            };
+            if rc2 < 0 {
+                return None;
+            }
+        }
+        let count = usize::try_from(ngroups).unwrap_or(0).min(groups.len());
+        Some(groups[..count].to_vec())
+    }
+
+    /// Bounded concurrent Unix-socket server hosting a shared [`OcController`] for `tominer`.
     pub struct OcHelperServer {
         config: OcHelperConfig,
-        backend: Arc<dyn OcBackend>,
+        shared: Arc<Mutex<SharedOcState>>,
+        next_session_id: AtomicU64,
         listener: UnixListener,
         parent_dir_fd: OwnedDirFd,
         socket_name: CString,
@@ -777,9 +1099,15 @@ mod unix_impl {
                 "tominer-oc-helper listening"
             );
 
+            let shared = Arc::new(Mutex::new(SharedOcState::new(
+                backend,
+                config.state_dir.as_deref(),
+            )));
+
             Ok(Self {
                 config,
-                backend,
+                shared,
+                next_session_id: AtomicU64::new(1),
                 listener,
                 parent_dir_fd,
                 socket_name,
@@ -791,48 +1119,101 @@ mod unix_impl {
             &self.config.socket_path
         }
 
-        /// Accepts and serves connections sequentially until `shutdown` becomes `true`.
+        /// Accepts and serves authenticated connections concurrently (up to
+        /// [`MAX_CONCURRENT_CLIENTS`]) until `shutdown` becomes `true`, joining all active
+        /// client threads cleanly before returning.
         pub fn run_until(&self, shutdown: &AtomicBool) {
-            while !shutdown.load(Ordering::Acquire) {
-                match self.listener.accept() {
-                    Ok((stream, _addr)) => {
-                        self.handle_connection(stream, shutdown);
+            let active_clients = Arc::new(AtomicUsize::new(0));
+            std::thread::scope(|scope| {
+                let mut workers: Vec<(Arc<AtomicBool>, std::thread::ScopedJoinHandle<'_, ()>)> =
+                    Vec::new();
+
+                while !shutdown.load(Ordering::Acquire) {
+                    reap_finished_workers(&mut workers);
+
+                    match self.listener.accept() {
+                        Ok((stream, _addr)) => {
+                            if !self.authorize_peer(&stream) {
+                                drop(stream);
+                                continue;
+                            }
+                            if !try_acquire_client_slot(&active_clients) {
+                                tracing::warn!(
+                                    max_clients = MAX_CONCURRENT_CLIENTS,
+                                    "rejecting oc-helper connection: max concurrent clients reached"
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                            let finished = Arc::new(AtomicBool::new(false));
+                            let guard = ActiveClientGuard {
+                                counter: Arc::clone(&active_clients),
+                                finished: Arc::clone(&finished),
+                            };
+                            let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+                            let handle = scope.spawn(move || {
+                                let _guard = guard;
+                                self.handle_connection(stream, session_id, shutdown);
+                            });
+                            workers.push((finished, handle));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                "accept error on {}: {e}",
+                                self.config.socket_path.display()
+                            );
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(25));
+                }
+                // `std::thread::scope` joins all remaining worker threads on exit.
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        fn is_authorized(&self, pid: u32, uid: u32, gid: u32) -> bool {
+            if self.config.allow_uids.contains(&uid) || self.config.allow_gids.contains(&gid) {
+                return true;
+            }
+            if self.config.allow_gids.is_empty() {
+                return false;
+            }
+            if pid > 0 {
+                let status_path = format!("/proc/{pid}/status");
+                match fs::read_to_string(&status_path) {
+                    Ok(status) => {
+                        return parse_proc_status_groups(&status, uid, gid).is_some_and(|groups| {
+                            groups.iter().any(|g| self.config.allow_gids.contains(g))
+                        });
                     }
                     Err(e) => {
-                        tracing::error!(
-                            "accept error on {}: {e}",
-                            self.config.socket_path.display()
+                        tracing::debug!(
+                            pid,
+                            error = %e,
+                            "cannot read /proc/<pid>/status for supplementary groups; falling back to getgrouplist"
                         );
-                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
+            lookup_nss_supplementary_groups(uid, gid)
+                .is_some_and(|groups| groups.iter().any(|g| self.config.allow_gids.contains(g)))
         }
 
-        fn is_authorized(&self, uid: u32, gid: u32) -> bool {
-            self.config.allow_uids.contains(&uid) || self.config.allow_gids.contains(&gid)
-        }
-
-        fn handle_connection(&self, mut stream: UnixStream, shutdown: &AtomicBool) {
-            if let Err(e) = stream.set_nonblocking(false) {
-                tracing::warn!("failed to set blocking mode on peer stream: {e}");
-                return;
-            }
-
+        fn authorize_peer(&self, stream: &UnixStream) -> bool {
             #[cfg(target_os = "linux")]
-            match tominer_hwmon::extract_peer_credentials(&stream) {
+            match tominer_hwmon::extract_peer_credentials(stream) {
                 Ok(creds) => {
-                    if !self.is_authorized(creds.uid, creds.gid) {
+                    if !self.is_authorized(creds.pid, creds.uid, creds.gid) {
                         tracing::warn!(
                             pid = creds.pid,
                             uid = creds.uid,
                             gid = creds.gid,
                             "rejecting unauthorized oc-helper peer"
                         );
-                        return;
+                        return false;
                     }
                     tracing::debug!(
                         pid = creds.pid,
@@ -840,18 +1221,32 @@ mod unix_impl {
                         gid = creds.gid,
                         "accepted authorized oc-helper peer"
                     );
+                    true
                 }
                 Err(e) => {
                     tracing::warn!("failed to extract SO_PEERCRED from peer: {e}");
-                    return;
+                    false
                 }
             }
 
             #[cfg(not(target_os = "linux"))]
             {
+                let _ = stream;
                 tracing::error!(
                     "SO_PEERCRED peer authentication is unsupported on this Unix platform; rejecting connection (fail-closed)"
                 );
+                false
+            }
+        }
+
+        fn handle_connection(
+            &self,
+            mut stream: UnixStream,
+            session_id: u64,
+            shutdown: &AtomicBool,
+        ) {
+            if let Err(e) = stream.set_nonblocking(false) {
+                tracing::warn!("failed to set blocking mode on peer stream: {e}");
                 return;
             }
 
@@ -865,8 +1260,7 @@ mod unix_impl {
                 return;
             }
 
-            let mut session =
-                SessionState::new(Arc::clone(&self.backend), self.config.state_dir.as_deref());
+            let mut session = SessionState::new(session_id, Arc::clone(&self.shared));
             run_bounded_session_loop(
                 &mut stream,
                 &mut session,
@@ -910,14 +1304,18 @@ mod windows_impl {
     use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use tominer_hwmon::oc::helper_ipc::normalize_windows_pipe_name;
     use tominer_hwmon::OcBackend;
 
-    use super::{run_bounded_session_loop, SessionState, READ_POLL_SLICE, WRITE_TIMEOUT};
+    use super::{
+        reap_finished_workers, run_bounded_session_loop, try_acquire_client_slot,
+        ActiveClientGuard, SessionState, SharedOcState, MAX_CONCURRENT_CLIENTS, READ_POLL_SLICE,
+        WRITE_TIMEOUT,
+    };
     use crate::{OcHelperConfig, OcHelperError};
 
     type Handle = *mut c_void;
@@ -1335,11 +1733,12 @@ mod windows_impl {
         }
     }
 
-    /// Synchronous Windows Named Pipe (`\\.\pipe\tominer-oc-helper`) server hosting an
-    /// [`OcController`] for `tominer`.
+    /// Bounded concurrent multi-instance Windows Named Pipe (`\\.\pipe\tominer-oc-helper`)
+    /// server hosting a shared [`OcController`] for `tominer`.
     pub struct OcHelperServer {
         config: OcHelperConfig,
-        backend: Arc<dyn OcBackend>,
+        shared: Arc<Mutex<SharedOcState>>,
+        next_session_id: AtomicU64,
         wide_pipe_name: Vec<u16>,
         initial_pipe: Mutex<Option<OwnedHandle>>,
     }
@@ -1361,6 +1760,10 @@ mod windows_impl {
             wide_pipe_name.push(0);
 
             let first_pipe = create_pipe_instance(&wide_pipe_name, true)?;
+            let shared = Arc::new(Mutex::new(SharedOcState::new(
+                backend,
+                config.state_dir.as_deref(),
+            )));
 
             tracing::info!(
                 pipe = %config.socket_path.display(),
@@ -1370,7 +1773,8 @@ mod windows_impl {
 
             Ok(Self {
                 config,
-                backend,
+                shared,
+                next_session_id: AtomicU64::new(1),
                 wide_pipe_name,
                 initial_pipe: Mutex::new(Some(first_pipe)),
             })
@@ -1381,43 +1785,79 @@ mod windows_impl {
             &self.config.socket_path
         }
 
-        /// Accepts and serves Named Pipe clients sequentially until `shutdown` becomes `true`.
+        /// Accepts and serves Named Pipe clients concurrently (up to [`MAX_CONCURRENT_CLIENTS`]
+        /// multi-instance pipe handles) until `shutdown` becomes `true`, joining all active
+        /// worker threads before returning.
         pub fn run_until(&self, shutdown: &AtomicBool) {
-            while !shutdown.load(Ordering::Acquire) {
-                let pipe = {
-                    let mut guard = self
-                        .initial_pipe
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard.take()
-                };
-                let pipe = match pipe {
-                    Some(p) => p,
-                    None => match create_pipe_instance(&self.wide_pipe_name, false) {
-                        Ok(p) => p,
+            let active_clients = Arc::new(AtomicUsize::new(0));
+            std::thread::scope(|scope| {
+                let mut workers: Vec<(Arc<AtomicBool>, std::thread::ScopedJoinHandle<'_, ()>)> =
+                    Vec::new();
+
+                while !shutdown.load(Ordering::Acquire) {
+                    reap_finished_workers(&mut workers);
+
+                    if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+
+                    let pipe = {
+                        let mut guard = self
+                            .initial_pipe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.take()
+                    };
+                    let pipe = match pipe {
+                        Some(p) => p,
+                        None => match create_pipe_instance(&self.wide_pipe_name, false) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::error!(
+                                    "CreateNamedPipeW error on {}: {e}",
+                                    self.config.socket_path.display()
+                                );
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        },
+                    };
+
+                    match self.accept_client(&pipe, shutdown) {
+                        Ok(true) => {
+                            if !try_acquire_client_slot(&active_clients) {
+                                tracing::warn!(
+                                    max_clients = MAX_CONCURRENT_CLIENTS,
+                                    "rejecting named pipe client: max concurrent clients reached"
+                                );
+                                drop(pipe);
+                                continue;
+                            }
+                            let finished = Arc::new(AtomicBool::new(false));
+                            let guard = ActiveClientGuard {
+                                counter: Arc::clone(&active_clients),
+                                finished: Arc::clone(&finished),
+                            };
+                            let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+                            let handle = scope.spawn(move || {
+                                let _guard = guard;
+                                self.handle_connection(pipe, session_id, shutdown);
+                            });
+                            workers.push((finished, handle));
+                        }
+                        Ok(false) => break,
                         Err(e) => {
                             tracing::error!(
-                                "CreateNamedPipeW error on {}: {e}",
+                                "ConnectNamedPipe error on {}: {e}",
                                 self.config.socket_path.display()
                             );
                             std::thread::sleep(Duration::from_millis(50));
-                            continue;
                         }
-                    },
-                };
-
-                match self.accept_client(&pipe, shutdown) {
-                    Ok(true) => self.handle_connection(pipe, shutdown),
-                    Ok(false) => break,
-                    Err(e) => {
-                        tracing::error!(
-                            "ConnectNamedPipe error on {}: {e}",
-                            self.config.socket_path.display()
-                        );
-                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
-            }
+                // `std::thread::scope` joins all remaining worker threads on exit.
+            });
         }
 
         fn accept_client(&self, pipe: &OwnedHandle, shutdown: &AtomicBool) -> io::Result<bool> {
@@ -1485,7 +1925,12 @@ mod windows_impl {
             }
         }
 
-        fn handle_connection(&self, pipe: OwnedHandle, shutdown: &AtomicBool) {
+        fn handle_connection(
+            &self,
+            pipe: OwnedHandle,
+            session_id: u64,
+            shutdown: &AtomicBool,
+        ) {
             let read_timeout = self.config.lease_duration.min(READ_POLL_SLICE);
             let mut stream = match OverlappedPipeStream::new(pipe, read_timeout) {
                 Ok(s) => s,
@@ -1496,11 +1941,14 @@ mod windows_impl {
             };
 
             if let Some(pid) = stream.client_pid() {
-                tracing::debug!(pid, "accepted local Windows Named Pipe oc-helper peer");
+                tracing::debug!(
+                    session_id,
+                    pid,
+                    "accepted local Windows Named Pipe oc-helper peer"
+                );
             }
 
-            let mut session =
-                SessionState::new(Arc::clone(&self.backend), self.config.state_dir.as_deref());
+            let mut session = SessionState::new(session_id, Arc::clone(&self.shared));
             run_bounded_session_loop(
                 &mut stream,
                 &mut session,
@@ -1517,3 +1965,29 @@ mod windows_impl {
 
 #[cfg(windows)]
 pub use windows_impl::OcHelperServer;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::unix_impl::parse_proc_status_groups;
+
+    #[test]
+    fn parse_proc_status_groups_verifies_uid_gid_and_extracts_supplementary_gids() {
+        let status = "\
+Name:\ttominer
+Uid:\t1000\t1000\t1000\t1000
+Gid:\t1000\t1000\t1000\t1000
+Groups:\t44 985 989 1000 
+";
+        assert_eq!(
+            parse_proc_status_groups(status, 1000, 1000),
+            Some(vec![44, 985, 989, 1000])
+        );
+        // PID reuse mismatch (different effective UID or GID) MUST fail closed.
+        assert_eq!(parse_proc_status_groups(status, 1001, 1000), None);
+        assert_eq!(parse_proc_status_groups(status, 1000, 1001), None);
+
+        // Empty supplementary group list still parses cleanly when UID/GID match.
+        let empty = "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\n";
+        assert_eq!(parse_proc_status_groups(empty, 1000, 1000), Some(vec![]));
+    }
+}

@@ -30,6 +30,9 @@ pub const MAX_HELPER_FRAME_BYTES: usize = 1024 * 1024;
 /// Default lease heartbeat interval (`15 s`) for dead-man baseline rollback.
 pub const HELPER_LEASE_SECS: u64 = 15;
 
+/// Default per-request read/write I/O timeout for [`OcHelperClient`] (`5 s`).
+pub const DEFAULT_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Default Windows Named Pipe path for `tominer-oc-helper`.
 pub const DEFAULT_WINDOWS_PIPE_NAME: &str = r"\\.\pipe\tominer-oc-helper";
 
@@ -72,8 +75,15 @@ pub enum OcHelperRequest {
     },
     RollbackDevice {
         pci_bus_id: PciBusId,
+        /// Optional persisted baseline snapshot for cross-session `--gpu-reset-oc` recovery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        baseline: Option<Box<GpuBaselineSnapshot>>,
     },
     RollbackAll,
+    /// Instructs `tominer-oc-helper` to retain this session's applied OC settings upon a clean
+    /// disconnect (used by `--no-reset-on-exit` and `tominer tune --apply`), while continuing to
+    /// roll back on abrupt disconnects, malformed frames, or dead-man lease expiry.
+    KeepOnDisconnect,
 }
 
 /// Helper-to-client IPC response.
@@ -94,6 +104,7 @@ pub enum OcHelperResponse {
         current: Option<GpuOcSpec>,
     },
     RolledBack,
+    KeepOnDisconnectAck,
     Error {
         code: String,
         message: String,
@@ -428,50 +439,372 @@ pub fn read_helper_frame<R: Read, T: for<'de> Deserialize<'de>>(reader: &mut R) 
 #[cfg(unix)]
 type HelperStream = std::os::unix::net::UnixStream;
 
-#[cfg(windows)]
-type HelperStream = std::fs::File;
+#[cfg(unix)]
+fn set_stream_read_timeout(stream: &mut HelperStream, timeout: Duration) -> io::Result<()> {
+    stream.set_read_timeout(Some(timeout))
+}
 
 #[cfg(unix)]
-fn open_helper_stream(path: &Path) -> io::Result<(PathBuf, HelperStream)> {
+fn open_helper_stream(path: &Path, io_timeout: Duration) -> io::Result<(PathBuf, HelperStream)> {
     let resolved = path.to_path_buf();
     let stream = std::os::unix::net::UnixStream::connect(&resolved)?;
+    stream.set_read_timeout(Some(io_timeout))?;
+    stream.set_write_timeout(Some(io_timeout))?;
     Ok((resolved, stream))
 }
 
 #[cfg(windows)]
-fn open_helper_stream(path: &Path) -> io::Result<(PathBuf, HelperStream)> {
-    const ERROR_PIPE_BUSY: i32 = 231;
+mod win_pipe {
+    use std::ffi::c_void;
+    use std::io::{self, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::time::Duration;
+
+    use super::normalize_windows_pipe_name;
+
+    type Handle = *mut c_void;
+
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_IO_PENDING: u32 = 997;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
         fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn ResetEvent(h_event: Handle) -> i32;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn GetOverlappedResult(
+            h_file: Handle,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *mut Overlapped) -> i32;
+        fn FlushFileBuffers(h_file: Handle) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
     }
 
-    let pipe_name = normalize_windows_pipe_name(path);
-    let open = || {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pipe_name)
-    };
+    struct OwnedHandle(Handle);
 
-    let stream = match open() {
-        Ok(f) => f,
-        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-            let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
-            wide.push(0);
-            let waited = unsafe {
-                // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name; `WaitNamedPipeW` only reads it.
-                WaitNamedPipeW(wide.as_ptr(), 2_000)
+    // SAFETY: Win32 kernel handles are process-global tokens transferable across threads when owned.
+    unsafe impl Send for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn raw(&self) -> Handle {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: Handle is exclusively owned and non-null/valid.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Overlapped Windows Named Pipe client stream with bounded read and write timeouts.
+    pub(super) struct OverlappedClientPipe {
+        pipe: OwnedHandle,
+        io_event: OwnedHandle,
+        read_timeout_ms: u32,
+        write_timeout_ms: u32,
+    }
+
+    impl OverlappedClientPipe {
+        pub(super) fn set_read_timeout(&mut self, timeout: Duration) {
+            self.read_timeout_ms = timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+        }
+    }
+
+    impl Read for OverlappedClientPipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            unsafe {
+                // SAFETY: `self.io_event` is a valid manual-reset event handle.
+                let _ = ResetEvent(self.io_event.raw());
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.io_event.raw(),
             };
-            if waited == 0 {
+            let mut read_bytes: u32 = 0;
+            let ok = unsafe {
+                // SAFETY: `buf` is valid writable storage and `ov` remains alive until I/O completes
+                // or is cancelled and awaited via `GetOverlappedResult` below.
+                ReadFile(
+                    self.pipe.raw(),
+                    buf.as_mut_ptr().cast(),
+                    to_read,
+                    &mut read_bytes,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(read_bytes as usize);
+            }
+            let err = unsafe {
+                // SAFETY: `GetLastError` has no preconditions.
+                GetLastError()
+            };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            let wait = unsafe {
+                // SAFETY: `self.io_event` is bound to `ov`.
+                WaitForSingleObject(self.io_event.raw(), self.read_timeout_ms)
+            };
+            if wait == WAIT_TIMEOUT {
+                let res = unsafe {
+                    // SAFETY: Cancel pending I/O and drain completion before returning so stack `ov`
+                    // and `buf` are never accessed after return.
+                    let _ = CancelIoEx(self.pipe.raw(), &mut ov);
+                    GetOverlappedResult(self.pipe.raw(), &mut ov, &mut read_bytes, 1)
+                };
+                if res != 0 && read_bytes > 0 {
+                    return Ok(read_bytes as usize);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper named pipe read timed out",
+                ));
+            }
+            if wait != WAIT_OBJECT_0 {
+                unsafe {
+                    // SAFETY: Cancel and drain pending overlapped read before returning error.
+                    let _ = CancelIoEx(self.pipe.raw(), &mut ov);
+                    let _ = GetOverlappedResult(self.pipe.raw(), &mut ov, &mut read_bytes, 1);
+                }
                 return Err(io::Error::last_os_error());
             }
-            open()?
+            let res = unsafe {
+                // SAFETY: `ov` signaled; retrieve transferred count.
+                GetOverlappedResult(self.pipe.raw(), &mut ov, &mut read_bytes, 1)
+            };
+            if res == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(read_bytes as usize)
         }
-        Err(e) => return Err(e),
-    };
-    Ok((PathBuf::from(pipe_name), stream))
+    }
+
+    impl Write for OverlappedClientPipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let to_write = buf.len().min(u32::MAX as usize) as u32;
+            unsafe {
+                // SAFETY: `self.io_event` is a valid manual-reset event handle.
+                let _ = ResetEvent(self.io_event.raw());
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.io_event.raw(),
+            };
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                // SAFETY: `buf` is valid readable memory and `ov` stays alive until completion/cancel.
+                WriteFile(
+                    self.pipe.raw(),
+                    buf.as_ptr().cast(),
+                    to_write,
+                    &mut written,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(written as usize);
+            }
+            let err = unsafe {
+                // SAFETY: `GetLastError` has no preconditions.
+                GetLastError()
+            };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            let wait = unsafe {
+                // SAFETY: Wait with bounded write timeout for overlapped completion.
+                WaitForSingleObject(self.io_event.raw(), self.write_timeout_ms)
+            };
+            if wait == WAIT_TIMEOUT {
+                unsafe {
+                    // SAFETY: Cancel and drain pending write before returning (no stack UAR).
+                    let _ = CancelIoEx(self.pipe.raw(), &mut ov);
+                    let _ = GetOverlappedResult(self.pipe.raw(), &mut ov, &mut written, 1);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "helper named pipe write timed out",
+                ));
+            }
+            if wait != WAIT_OBJECT_0 {
+                unsafe {
+                    // SAFETY: Cancel and drain pending write before returning error.
+                    let _ = CancelIoEx(self.pipe.raw(), &mut ov);
+                    let _ = GetOverlappedResult(self.pipe.raw(), &mut ov, &mut written, 1);
+                }
+                return Err(io::Error::last_os_error());
+            }
+            let res = unsafe {
+                // SAFETY: `ov` signaled; collect written byte count.
+                GetOverlappedResult(self.pipe.raw(), &mut ov, &mut written, 1)
+            };
+            if res == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(written as usize)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let ok = unsafe {
+                // SAFETY: `self.pipe` is a valid connected named pipe handle.
+                FlushFileBuffers(self.pipe.raw())
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn open_helper_stream(
+        path: &Path,
+        io_timeout: Duration,
+    ) -> io::Result<(PathBuf, OverlappedClientPipe)> {
+        let pipe_name = normalize_windows_pipe_name(path);
+        let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
+        wide.push(0);
+        let timeout_ms = io_timeout.as_millis().clamp(1, u32::MAX as u128) as u32;
+
+        let try_open = || -> Result<OwnedHandle, u32> {
+            let h = unsafe {
+                // SAFETY: `wide` is NUL-terminated UTF-16 pipe path.
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                Err(unsafe {
+                    // SAFETY: `GetLastError` has no preconditions.
+                    GetLastError()
+                })
+            } else {
+                Ok(OwnedHandle(h))
+            }
+        };
+
+        let pipe = match try_open() {
+            Ok(h) => h,
+            Err(ERROR_PIPE_BUSY) => {
+                let waited = unsafe {
+                    // SAFETY: `wide` is NUL-terminated UTF-16 pipe name.
+                    WaitNamedPipeW(wide.as_ptr(), timeout_ms)
+                };
+                if waited == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                try_open().map_err(|e| io::Error::from_raw_os_error(e as i32))?
+            }
+            Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+        };
+
+        let ev = unsafe {
+            // SAFETY: Anonymous manual-reset event initialized unsignaled.
+            CreateEventW(ptr::null_mut(), 1, 0, ptr::null())
+        };
+        if ev.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok((
+            PathBuf::from(pipe_name),
+            OverlappedClientPipe {
+                pipe,
+                io_event: OwnedHandle(ev),
+                read_timeout_ms: timeout_ms,
+                write_timeout_ms: timeout_ms,
+            },
+        ))
+    }
+}
+
+#[cfg(windows)]
+type HelperStream = win_pipe::OverlappedClientPipe;
+
+#[cfg(windows)]
+fn set_stream_read_timeout(stream: &mut HelperStream, timeout: Duration) -> io::Result<()> {
+    stream.set_read_timeout(timeout);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_helper_stream(path: &Path, io_timeout: Duration) -> io::Result<(PathBuf, HelperStream)> {
+    win_pipe::open_helper_stream(path, io_timeout)
 }
 
 #[cfg(any(unix, windows))]
@@ -485,20 +818,38 @@ struct HelperConnection {
 #[cfg(any(unix, windows))]
 pub struct OcHelperClient {
     socket_path: PathBuf,
+    io_timeout: Duration,
     pinned_devices: HashMap<PciBusId, DevicePin>,
     conn: Mutex<HelperConnection>,
 }
 
 #[cfg(any(unix, windows))]
 impl OcHelperClient {
-    /// Connects to `socket_path` (or Named Pipe on Windows) and completes the protocol v1 `Handshake`.
+    /// Connects to `socket_path` (or Named Pipe on Windows) using [`DEFAULT_CLIENT_IO_TIMEOUT`]
+    /// and completes the protocol v1 `Handshake`.
     pub fn connect(socket_path: impl AsRef<Path>, devices: Vec<DevicePin>) -> Result<Self, OcError> {
-        let (path, mut stream) = open_helper_stream(socket_path.as_ref()).map_err(|e| {
-            OcError::Io(format!(
-                "connect helper '{}': {e}",
-                socket_path.as_ref().display()
-            ))
-        })?;
+        Self::connect_with_timeout(socket_path, devices, DEFAULT_CLIENT_IO_TIMEOUT)
+    }
+
+    /// Connects to `socket_path` (or Named Pipe on Windows) with explicit per-request read/write
+    /// socket timeouts and completes the protocol v1 `Handshake`.
+    pub fn connect_with_timeout(
+        socket_path: impl AsRef<Path>,
+        devices: Vec<DevicePin>,
+        io_timeout: Duration,
+    ) -> Result<Self, OcError> {
+        let io_timeout = if io_timeout.is_zero() {
+            DEFAULT_CLIENT_IO_TIMEOUT
+        } else {
+            io_timeout
+        };
+        let (path, mut stream) =
+            open_helper_stream(socket_path.as_ref(), io_timeout).map_err(|e| {
+                OcError::Io(format!(
+                    "connect helper '{}': {e}",
+                    socket_path.as_ref().display()
+                ))
+            })?;
 
         let mut pinned_devices = HashMap::with_capacity(devices.len());
         for pin in &devices {
@@ -513,8 +864,16 @@ impl OcHelperClient {
         let mut reader = HelperFrameReader::new();
         write_helper_frame(&mut stream, &req)
             .map_err(|e| OcError::Io(format!("send handshake: {e}")))?;
+        let deadline = Instant::now() + io_timeout;
         let resp: OcHelperResponse = reader
-            .read_frame(&mut stream)
+            .read_frame_with_deadline(
+                &mut stream,
+                io_timeout,
+                deadline,
+                io_timeout,
+                set_stream_read_timeout,
+                || false,
+            )
             .map_err(|e| OcError::Io(format!("read handshake ack: {e}")))?;
         match resp {
             OcHelperResponse::HandshakeAck {
@@ -522,6 +881,7 @@ impl OcHelperClient {
                 ..
             } => Ok(Self {
                 socket_path: path,
+                io_timeout,
                 pinned_devices,
                 conn: Mutex::new(HelperConnection { stream, reader }),
             }),
@@ -543,6 +903,11 @@ impl OcHelperClient {
         &self.socket_path
     }
 
+    /// Returns the configured per-request I/O timeout for this client.
+    pub const fn io_timeout(&self) -> Duration {
+        self.io_timeout
+    }
+
     /// Sends a lease heartbeat to reset the helper's dead-man rollback timer.
     pub fn send_heartbeat(&self) -> Result<(), OcError> {
         match self.roundtrip(&OcHelperRequest::Heartbeat)? {
@@ -551,6 +916,21 @@ impl OcHelperClient {
                 Err(OcError::Backend(format!("[{code}] {message}")))
             }
             other => Err(OcError::Backend(format!("unexpected heartbeat ack: {other:?}"))),
+        }
+    }
+
+    /// Instructs the helper to retain this session's applied OC settings upon a clean disconnect
+    /// (used by `tominer tune --apply` and `--no-reset-on-exit`), while still rolling back on
+    /// crashes, protocol errors, or lease timeouts.
+    pub fn keep_on_disconnect(&self) -> Result<(), OcError> {
+        match self.roundtrip(&OcHelperRequest::KeepOnDisconnect)? {
+            OcHelperResponse::KeepOnDisconnectAck => Ok(()),
+            OcHelperResponse::Error { code, message } => {
+                Err(OcError::Backend(format!("[{code}] {message}")))
+            }
+            other => Err(OcError::Backend(format!(
+                "unexpected keep_on_disconnect ack: {other:?}"
+            ))),
         }
     }
 
@@ -590,9 +970,19 @@ impl OcHelperClient {
             .map_err(|_| OcError::Io("helper IPC mutex poisoned".into()))?;
         let HelperConnection { stream, reader } = &mut *guard;
         write_helper_frame(stream, req).map_err(|e| OcError::Io(format!("helper write: {e}")))?;
-        reader
-            .read_frame(stream)
-            .map_err(|e| OcError::Io(format!("helper read: {e}")))
+        let deadline = Instant::now() + self.io_timeout;
+        let res = reader.read_frame_with_deadline(
+            stream,
+            self.io_timeout,
+            deadline,
+            self.io_timeout,
+            set_stream_read_timeout,
+            || false,
+        );
+        if res.is_err() {
+            reader.reset();
+        }
+        res.map_err(|e| OcError::Io(format!("helper read: {e}")))
     }
 }
 
@@ -670,6 +1060,7 @@ impl OcBackend for OcHelperClient {
     fn rollback_device(&self, baseline: &GpuBaselineSnapshot) -> Result<(), OcError> {
         match self.roundtrip(&OcHelperRequest::RollbackDevice {
             pci_bus_id: baseline.pin.pci_bus_id.clone(),
+            baseline: Some(Box::new(baseline.clone())),
         })? {
             OcHelperResponse::RolledBack => Ok(()),
             OcHelperResponse::Error { code, message } => {
@@ -681,6 +1072,23 @@ impl OcBackend for OcHelperClient {
 
     fn heartbeat(&self) -> Result<(), OcError> {
         self.send_heartbeat()
+    }
+
+    fn keep_on_disconnect(&self) -> Result<(), OcError> {
+        OcHelperClient::keep_on_disconnect(self)
+    }
+
+    fn recover_persisted(&self) -> Result<usize, OcError> {
+        let mut restored = 0usize;
+        let pcis: Vec<PciBusId> = self.pinned_devices.keys().cloned().collect();
+        for pci in pcis {
+            let (baseline, _) = self.query_snapshot(&pci)?;
+            if let Some(snap) = baseline {
+                self.rollback_device(&snap)?;
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 }
 
@@ -1009,5 +1417,44 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
         assert_eq!(reader.calls, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_connect_and_roundtrip_enforce_explicit_socket_read_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("stalled-helper.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Accept and hold socket open without sending any response bytes.
+        let server_handle = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(600));
+        });
+
+        let pci = PciBusId::parse("09:00.0").unwrap();
+        let pin = DevicePin {
+            pci_bus_id: pci,
+            uuid: Some("AMD-TIMEOUT".into()),
+        };
+        let t0 = Instant::now();
+        let err = match OcHelperClient::connect_with_timeout(
+            &sock_path,
+            vec![pin],
+            Duration::from_millis(120),
+        ) {
+            Ok(_) => panic!("stalled helper must time out"),
+            Err(e) => e,
+        };
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, OcError::Io(_)),
+            "expected Io timeout error, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "client handshake should time out near 120ms, took {elapsed:?}"
+        );
+        server_handle.join().unwrap();
     }
 }

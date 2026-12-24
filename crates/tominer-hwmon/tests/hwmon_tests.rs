@@ -70,11 +70,14 @@ fn live_rx6700xt_unprivileged_amdgpu_hwmon_telemetry() {
     let hotspot = rx.hotspot_c.expect("live hotspot_c must not be null");
     assert!(hotspot > 10.0 && hotspot < 125.0, "unexpected live hotspot {hotspot} °C");
 
-    let core = rx.core_clock_mhz.expect("live core_clock_mhz must not be null");
-    assert!(core > 0, "core_clock_mhz must be > 0");
-
-    let mem = rx.mem_clock_mhz.expect("live mem_clock_mhz must not be null");
-    assert!(mem > 0, "mem_clock_mhz must be > 0");
+    // When an AMD GPU is idle/clock-gated in D3 (`S: 0Mhz *`), core/mem clocks honestly report
+    // `None` (JSON `null`) rather than fabricated `0`; whenever present they must be > 0.
+    if let Some(core) = rx.core_clock_mhz {
+        assert!(core > 0, "core_clock_mhz must be > 0 when present");
+    }
+    if let Some(mem) = rx.mem_clock_mhz {
+        assert!(mem > 0, "mem_clock_mhz must be > 0 when present");
+    }
 
     let pwr = rx.power_w.expect("live power_w must not be null");
     assert!(pwr > 0.0, "power_w must be > 0");
@@ -83,6 +86,10 @@ fn live_rx6700xt_unprivileged_amdgpu_hwmon_telemetry() {
     let json = serde_json::to_value(rx).unwrap();
     assert_eq!(json["pci_bus_id"], rx.pci_bus_id);
     assert!(json["temperature_c"].as_f64().unwrap() > 10.0);
+    match rx.core_clock_mhz {
+        Some(c) => assert_eq!(json["core_clock_mhz"], c),
+        None => assert_eq!(json["core_clock_mhz"], serde_json::Value::Null),
+    }
 
     sampler.stop();
 }

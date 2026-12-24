@@ -106,7 +106,7 @@ pub enum Adl2Error {
     DeviceNotFound { pci: String },
     #[error("ADL2 call '{op}' failed with code {code}")]
     DriverError { op: &'static str, code: i32 },
-    #[error("ADL2 OC write operation '{0}' is not implemented on Windows (read-only telemetry only)")]
+    #[error("ADL2 OC write operation '{0}' is not implemented on Windows (read-only telemetry only; use AMD Adrenalin tuning on Windows or Linux amdgpu sysfs)")]
     UnsupportedOperation(&'static str),
 }
 

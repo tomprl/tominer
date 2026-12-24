@@ -23,7 +23,7 @@ pub enum NvApiError {
     Unavailable(String),
     #[error("NVAPI operation '{op}' failed with status {status}")]
     DriverError { op: &'static str, status: i32 },
-    #[error("NVAPI operation '{0}' is not implemented on Windows; NVML controls remain active")]
+    #[error("NVAPI operation '{0}' is not implemented on Windows (read-only; use NVML power/clock locks via --gpu-power/--gpu-lcore/--gpu-lmem or MSI Afterburner)")]
     UnsupportedOperation(&'static str),
 }
 

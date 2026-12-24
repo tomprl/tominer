@@ -159,6 +159,28 @@ pub enum OcApplyStatus {
     NoOp,
 }
 
+/// Exact hardware OC domains actually mutated during an [`OcBackend::apply_oc`] call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedOcDomains {
+    pub power_limit: bool,
+    pub gpu_locked_clocks: bool,
+    pub mem_locked_clocks: bool,
+    pub core_offset: bool,
+    pub mem_offset: bool,
+    pub fan_manual: bool,
+}
+
+impl AppliedOcDomains {
+    pub const fn any_nvml_domain(self) -> bool {
+        self.power_limit
+            || self.gpu_locked_clocks
+            || self.mem_locked_clocks
+            || self.core_offset
+            || self.mem_offset
+            || self.fan_manual
+    }
+}
+
 /// Detailed result returned by [`OcBackend::apply_oc`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcApplyResult {
@@ -167,6 +189,9 @@ pub struct OcApplyResult {
     pub applied_lock_mhz: Option<u32>,
     pub clock_snapshot: Option<MemLockClockSnapshot>,
     pub warnings: Vec<String>,
+    /// Domains confirmed mutated on hardware when `status == OcApplyStatus::Applied`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_domains: Option<AppliedOcDomains>,
 }
 
 /// Errors produced during OC validation, identity pinning, or backend execution.
@@ -222,6 +247,19 @@ pub trait OcBackend: Send + Sync {
     fn heartbeat(&self) -> Result<(), OcError> {
         Ok(())
     }
+
+    /// Instructs an out-of-process OC backend (e.g. `tominer-oc-helper`) to retain applied OC
+    /// settings on a clean disconnect (`--no-reset-on-exit` / `tominer tune --apply`), while
+    /// preserving rollback on crashes or dead-man lease expiry.
+    fn keep_on_disconnect(&self) -> Result<(), OcError> {
+        Ok(())
+    }
+
+    /// Recovers and rolls back any persisted crash baselines held by an out-of-process backend
+    /// (e.g. `tominer-oc-helper` `state_dir`), returning the number of devices restored.
+    fn recover_persisted(&self) -> Result<usize, OcError> {
+        Ok(0)
+    }
 }
 
 /// Internal NVML OC operations trait enabling deterministic unit testing of partial-OC rollback,
@@ -229,6 +267,7 @@ pub trait OcBackend: Send + Sync {
 trait NvmlOcOps: Send + Sync {
     fn has_device(&self, pci: &PciBusId) -> bool;
     fn query_uuid_by_pci(&self, pci: &PciBusId) -> Result<Option<String>, NvmlError>;
+    fn query_clocks_mhz(&self, pci: &PciBusId) -> Result<(u32, u32), NvmlError>;
     fn capture_baseline(&self, pci: &PciBusId) -> Result<NvmlBaseline, NvmlError>;
     fn set_power_limit(&self, pci: &PciBusId, limit: PowerLimit) -> Result<u32, NvmlError>;
     fn set_gpu_locked_clocks(&self, pci: &PciBusId, mhz: u32) -> Result<(), NvmlError>;
@@ -246,6 +285,10 @@ impl NvmlOcOps for NvmlBackend {
 
     fn query_uuid_by_pci(&self, pci: &PciBusId) -> Result<Option<String>, NvmlError> {
         NvmlBackend::query_uuid_by_pci(self, pci)
+    }
+
+    fn query_clocks_mhz(&self, pci: &PciBusId) -> Result<(u32, u32), NvmlError> {
+        NvmlBackend::query_clocks_mhz(self, pci)
     }
 
     fn capture_baseline(&self, pci: &PciBusId) -> Result<NvmlBaseline, NvmlError> {
@@ -281,48 +324,6 @@ impl NvmlOcOps for NvmlBackend {
     }
 }
 
-/// Guarded NVML internal export-table [`MemPolicyIo`] adapter backed by [`NvmlBackend`].
-///
-/// Validates `nvmlInternalGetExportTable` symbol bounds against `libnvidia-ml` / `nvml.dll` via
-/// `dladdr()` + `/proc/self/maps` (Linux) or PE `SizeOfImage` bounds (Windows) before any policy
-/// table access and reads live clocks via public NVML.
-struct NvmlExportPolicyIo(Arc<NvmlBackend>);
-
-impl MemPolicyIo for NvmlExportPolicyIo {
-    fn read_policy_bytes(&self, pci: &PciBusId) -> Result<Vec<u8>, MemLockError> {
-        if !self.0.has_device(pci) {
-            return Err(MemLockError::BackendError(format!(
-                "NVML device not found for PCI {pci}"
-            )));
-        }
-        // Standard internal export table probe GUID for memory clock policy interface; verified
-        // strictly against the loaded NVML library bounds without dereferencing unverified slots.
-        const MEM_POLICY_TABLE_GUID: [u8; 16] = [
-            0x79, 0x73, 0x3b, 0x45, 0x8a, 0x1e, 0x4f, 0x92, 0xb1, 0x0c, 0x4e, 0x2d, 0x86, 0xa5,
-            0x39, 0x11,
-        ];
-        self.0
-            .verified_internal_export_table(&MEM_POLICY_TABLE_GUID)
-            .map_err(MemLockError::BackendError)?;
-        Err(MemLockError::BackendError(
-            "nvmlInternalGetExportTable verified bounds, but driver-specific policy table layout is unsupported on this build"
-                .into(),
-        ))
-    }
-
-    fn write_policy_bytes(&self, _pci: &PciBusId, _bytes: &[u8]) -> Result<(), MemLockError> {
-        Err(MemLockError::BackendError(
-            "driver-specific NVML internal policy write unavailable".into(),
-        ))
-    }
-
-    fn read_actual_clocks_mhz(&self, pci: &PciBusId) -> Result<(u32, u32), MemLockError> {
-        self.0
-            .query_clocks_mhz(pci)
-            .map_err(|e| MemLockError::BackendError(e.to_string()))
-    }
-}
-
 /// Configuration for [`InProcessOcBackend`].
 #[derive(Debug, Clone, Default)]
 pub struct InProcessOcConfig {
@@ -345,20 +346,6 @@ pub fn sanitize_linux_nvidia_mem_clock(
     #[cfg(not(target_os = "linux"))]
     let _ = force_mclock_810;
     (requested_mhz, None)
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct AppliedNvmlDomains {
-    power: bool,
-    lcore: bool,
-    gpc_offset: bool,
-    mem_offset: bool,
-}
-
-impl AppliedNvmlDomains {
-    const fn any_nvml_domain(self) -> bool {
-        self.power || self.lcore || self.gpc_offset || self.mem_offset
-    }
 }
 
 /// Opt-in in-process OC backend using `amdgpu` sysfs, NVML, ADL2, and NVAPI.
@@ -392,11 +379,8 @@ impl InProcessOcBackend {
         for d in amd_list {
             amd_devices.insert(d.pci_bus_id.clone(), d);
         }
-        let nvml_raw = NvmlBackend::try_open().map(Arc::new);
-        let mem_policy_io: Option<Arc<dyn MemPolicyIo>> = nvml_raw
-            .as_ref()
-            .map(|n| Arc::new(NvmlExportPolicyIo(Arc::clone(n))) as Arc<dyn MemPolicyIo>);
-        let nvml: Option<Arc<dyn NvmlOcOps>> = nvml_raw.map(|n| n as Arc<dyn NvmlOcOps>);
+        let nvml: Option<Arc<dyn NvmlOcOps>> =
+            NvmlBackend::try_open().map(|n| Arc::new(n) as Arc<dyn NvmlOcOps>);
         let adl2 = Adl2Backend::try_open().ok().flatten();
         let nvapi = NvApiBackend::try_open().ok().flatten();
         Self {
@@ -407,7 +391,7 @@ impl InProcessOcBackend {
             adl2,
             nvapi,
             memlock_mgr: Mutex::new(NvmlMemLockManager::new()),
-            mem_policy_io,
+            mem_policy_io: None,
         }
     }
 
@@ -427,12 +411,12 @@ impl InProcessOcBackend {
         nvml: &dyn NvmlOcOps,
         pci: &PciBusId,
         baseline: &GpuBaselineSnapshot,
-        applied: AppliedNvmlDomains,
+        applied: AppliedOcDomains,
     ) {
         if applied.any_nvml_domain() {
             let mut partial = NvmlBaseline {
                 pci_bus_id: pci.clone(),
-                power_limit_mw: if applied.power {
+                power_limit_mw: if applied.power_limit {
                     baseline.nvml.as_ref().and_then(|b| b.power_limit_mw)
                 } else {
                     None
@@ -445,11 +429,11 @@ impl InProcessOcBackend {
                 num_fans: baseline.nvml.as_ref().map_or(1, |b| b.num_fans),
             };
             partial.mark_applied_domains(
-                applied.lcore,
-                false,
-                applied.gpc_offset,
+                applied.gpu_locked_clocks,
+                applied.mem_locked_clocks,
+                applied.core_offset,
                 applied.mem_offset,
-                false,
+                applied.fan_manual,
             );
             if let Err(rb_err) = nvml.rollback_baseline(&partial) {
                 tracing::error!(
@@ -585,11 +569,13 @@ impl OcBackend for InProcessOcBackend {
                             || out.applied_fan_pct.is_some()
                         {
                             OcApplyStatus::Applied
+                        } else if !warnings.is_empty() {
+                            OcApplyStatus::SkippedUnsupported
                         } else {
                             OcApplyStatus::NoOp
                         },
                         actual_mem_mhz: sample.mem_clock_mhz,
-                        applied_lock_mhz: spec.lmem_mhz,
+                        applied_lock_mhz: if out.applied_od { spec.lmem_mhz } else { None },
                         clock_snapshot: Some(MemLockClockSnapshot {
                             actual_mem_mhz: sample.mem_clock_mhz.unwrap_or(0),
                             requested_lock_mhz: spec.lmem_mhz,
@@ -597,6 +583,7 @@ impl OcBackend for InProcessOcBackend {
                             actual_core_mhz: sample.core_clock_mhz.unwrap_or(0),
                         }),
                         warnings,
+                        applied_domains: None,
                     })
                 }
                 Err(AmdSysfsError::PermissionDenied { .. }) => Ok(OcApplyResult {
@@ -612,19 +599,27 @@ impl OcBackend for InProcessOcBackend {
             if nvml.has_device(&pin.pci_bus_id) {
                 let mut result = OcApplyResult::default();
                 let mut mutated_any = false;
-                let mut applied = AppliedNvmlDomains::default();
+                let mut unsupported_any = false;
+                let mut applied = AppliedOcDomains::default();
 
                 if let Some(pwr) = spec.power_limit {
                     match nvml.set_power_limit(&pin.pci_bus_id, pwr) {
                         Ok(_) => {
                             mutated_any = true;
-                            applied.power = true;
+                            applied.power_limit = true;
                         }
                         Err(NvmlError::NoPermission) => {
                             return Ok(OcApplyResult {
                                 status: OcApplyStatus::SkippedUnprivileged,
                                 ..Default::default()
                             });
+                        }
+                        Err(NvmlError::NotSupported) => {
+                            unsupported_any = true;
+                            result.warnings.push(
+                                "NVIDIA NVML nvmlDeviceSetPowerManagementLimit is unsupported on this GPU/driver"
+                                    .into(),
+                            );
                         }
                         Err(e) => return Err(OcError::Backend(e.to_string())),
                     }
@@ -633,7 +628,7 @@ impl OcBackend for InProcessOcBackend {
                     match nvml.set_gpu_locked_clocks(&pin.pci_bus_id, lcore) {
                         Ok(()) => {
                             mutated_any = true;
-                            applied.lcore = lcore != 0;
+                            applied.gpu_locked_clocks = lcore != 0;
                         }
                         Err(NvmlError::NoPermission) => {
                             if !mutated_any {
@@ -648,6 +643,13 @@ impl OcBackend for InProcessOcBackend {
                                     .into(),
                             ));
                         }
+                        Err(NvmlError::NotSupported) => {
+                            unsupported_any = true;
+                            result.warnings.push(
+                                "NVIDIA NVML nvmlDeviceSetGpuLockedClocks is unsupported on this GPU/driver"
+                                    .into(),
+                            );
+                        }
                         Err(e) => {
                             if mutated_any {
                                 self.rollback_partial_nvml(nvml.as_ref(), &pin.pci_bus_id, baseline, applied);
@@ -660,7 +662,7 @@ impl OcBackend for InProcessOcBackend {
                     match nvml.set_core_offset(&pin.pci_bus_id, off) {
                         Ok(()) => {
                             mutated_any = true;
-                            applied.gpc_offset = true;
+                            applied.core_offset = true;
                         }
                         Err(NvmlError::NoPermission) => {
                             if !mutated_any {
@@ -680,14 +682,17 @@ impl OcBackend for InProcessOcBackend {
                                 if let Err(err) =
                                     nvapi.set_pstate_offsets(&pin.pci_bus_id, Some(off), None)
                                 {
+                                    unsupported_any = true;
                                     result.warnings.push(err.to_string());
                                 } else {
                                     mutated_any = true;
                                 }
                             } else {
-                                result
-                                    .warnings
-                                    .push("nvmlDeviceSetGpcClkVfOffset unsupported".into());
+                                unsupported_any = true;
+                                result.warnings.push(
+                                    "NVIDIA NVML nvmlDeviceSetGpcClkVfOffset is unsupported on this GPU/driver (use --gpu-lcore or vendor tuning tools)"
+                                        .into(),
+                                );
                             }
                         }
                         Err(e) => {
@@ -722,14 +727,17 @@ impl OcBackend for InProcessOcBackend {
                                 if let Err(err) =
                                     nvapi.set_pstate_offsets(&pin.pci_bus_id, None, Some(off))
                                 {
+                                    unsupported_any = true;
                                     result.warnings.push(err.to_string());
                                 } else {
                                     mutated_any = true;
                                 }
                             } else {
-                                result
-                                    .warnings
-                                    .push("nvmlDeviceSetMemClkVfOffset unsupported".into());
+                                unsupported_any = true;
+                                result.warnings.push(
+                                    "NVIDIA NVML nvmlDeviceSetMemClkVfOffset is unsupported on this GPU/driver (use --gpu-lmem or vendor tuning tools)"
+                                        .into(),
+                                );
                             }
                         }
                         Err(e) => {
@@ -743,13 +751,15 @@ impl OcBackend for InProcessOcBackend {
                 if let Some(vddc) = spec.vddc_offset_mv.filter(|&v| v != 0) {
                     if let Some(ref nvapi) = self.nvapi {
                         if let Err(err) = nvapi.set_vddc_offset(&pin.pci_bus_id, vddc) {
+                            unsupported_any = true;
                             result.warnings.push(err.to_string());
                         } else {
                             mutated_any = true;
                         }
                     } else {
+                        unsupported_any = true;
                         result.warnings.push(
-                            "NVIDIA Linux NVML does not expose --gpu-vddc-offset on this SKU; skipping"
+                            "NVIDIA NVML does not expose --gpu-vddc-offset on this platform/SKU (read-only; use --gpu-power/--gpu-lcore/--gpu-lmem)"
                                 .into(),
                         );
                     }
@@ -763,7 +773,7 @@ impl OcBackend for InProcessOcBackend {
                                         mgr.rollback_device(io.as_ref(), &pin.pci_bus_id)
                                     {
                                         result.warnings.push(format!(
-                                            "failed to unlock internal NVML memlock: {err}"
+                                            "failed to unlock custom NVML memlock: {err}"
                                         ));
                                     } else {
                                         mutated_any = true;
@@ -804,8 +814,19 @@ impl OcBackend for InProcessOcBackend {
                         match nvml.set_memory_locked_clocks_public(&pin.pci_bus_id, lmem) {
                             Ok(obs) => {
                                 mutated_any = true;
+                                applied.mem_locked_clocks = true;
+                                let actual_core_mhz = nvml
+                                    .query_clocks_mhz(&pin.pci_bus_id)
+                                    .map(|(_, core)| core)
+                                    .unwrap_or_else(|_| spec.lcore_mhz.unwrap_or(0));
                                 result.actual_mem_mhz = Some(obs);
                                 result.applied_lock_mhz = Some(lmem);
+                                result.clock_snapshot = Some(MemLockClockSnapshot {
+                                    actual_mem_mhz: obs,
+                                    requested_lock_mhz: Some(raw_lmem),
+                                    applied_lock_mhz: Some(lmem),
+                                    actual_core_mhz,
+                                });
                             }
                             Err(NvmlError::NoPermission) => {
                                 if !mutated_any {
@@ -847,15 +868,52 @@ impl OcBackend for InProcessOcBackend {
                                                 result.clock_snapshot = Some(snap);
                                             }
                                             Err(mem_err) => {
+                                                unsupported_any = true;
                                                 result.warnings.push(format!(
-                                                    "public NVML memlock rejected ({e}); guarded NvmlMemLockManager fallback failed ({mem_err})"
+                                                    "public NVML memlock rejected ({e}); custom memlock policy fallback failed ({mem_err})"
                                                 ));
                                             }
                                         }
-                                    } else {
+                                    } else if let NvmlError::LockVerifyMismatch {
+                                        expected,
+                                        observed,
+                                    } = e
+                                    {
+                                        // `nvmlDeviceSetMemoryLockedClocks` itself returned NVML_SUCCESS,
+                                        // so the lock ceiling is active in the driver even if an active
+                                        // display/VBIOS floor currently holds memory above `expected`.
+                                        mutated_any = true;
+                                        applied.mem_locked_clocks = true;
+                                        let actual_core_mhz = nvml
+                                            .query_clocks_mhz(&pin.pci_bus_id)
+                                            .map(|(_, core)| core)
+                                            .unwrap_or_else(|_| spec.lcore_mhz.unwrap_or(0));
+                                        result.actual_mem_mhz = Some(observed);
+                                        result.applied_lock_mhz = Some(expected);
+                                        result.clock_snapshot = Some(MemLockClockSnapshot {
+                                            actual_mem_mhz: observed,
+                                            requested_lock_mhz: Some(raw_lmem),
+                                            applied_lock_mhz: Some(expected),
+                                            actual_core_mhz,
+                                        });
                                         result.warnings.push(format!(
-                                            "public NVML memlock rejected ({e}); guarded internal memlock I/O unavailable"
+                                            "nvmlDeviceSetMemoryLockedClocks({expected} MHz) accepted by driver, but observed memory clock is currently {observed} MHz (display load or VBIOS floor may hold a higher P-state)"
                                         ));
+                                    } else if matches!(e, NvmlError::NotSupported) {
+                                        unsupported_any = true;
+                                        result.warnings.push(format!(
+                                            "NVIDIA NVML nvmlDeviceSetMemoryLockedClocks({lmem} MHz) is not supported on this GPU/driver"
+                                        ));
+                                    } else {
+                                        if mutated_any {
+                                            self.rollback_partial_nvml(
+                                                nvml.as_ref(),
+                                                &pin.pci_bus_id,
+                                                baseline,
+                                                applied,
+                                            );
+                                        }
+                                        return Err(OcError::Backend(e.to_string()));
                                     }
                                 } else {
                                     if mutated_any {
@@ -871,6 +929,7 @@ impl OcBackend for InProcessOcBackend {
                     match nvml.set_fan_duty(&pin.pci_bus_id, fan) {
                         Ok(()) => {
                             mutated_any = true;
+                            applied.fan_manual = true;
                         }
                         Err(NvmlError::NoPermission)
                             if !mutated_any && !spec.has_hardware_oc() =>
@@ -881,6 +940,13 @@ impl OcBackend for InProcessOcBackend {
                                 ..Default::default()
                             });
                         }
+                        Err(NvmlError::NotSupported) => {
+                            unsupported_any = true;
+                            result.warnings.push(
+                                "NVIDIA NVML fan duty control is unsupported on this GPU/driver"
+                                    .into(),
+                            );
+                        }
                         Err(err) => {
                             result
                                 .warnings
@@ -888,11 +954,14 @@ impl OcBackend for InProcessOcBackend {
                         }
                     }
                 }
-                result.status = if mutated_any {
-                    OcApplyStatus::Applied
+                if mutated_any {
+                    result.status = OcApplyStatus::Applied;
+                    result.applied_domains = Some(applied);
+                } else if unsupported_any {
+                    result.status = OcApplyStatus::SkippedUnsupported;
                 } else {
-                    OcApplyStatus::NoOp
-                };
+                    result.status = OcApplyStatus::NoOp;
+                }
                 return Ok(result);
             }
         }
@@ -1121,6 +1190,7 @@ impl OcBackend for MockOcBackend {
                 actual_core_mhz: spec.lcore_mhz.unwrap_or(2100),
             }),
             warnings: Vec::new(),
+            applied_domains: None,
         })
     }
 
@@ -1288,6 +1358,15 @@ mod tests {
                 .ok_or_else(|| NvmlError::DeviceNotFound {
                     pci: pci.to_string(),
                 })
+        }
+
+        fn query_clocks_mhz(&self, pci: &PciBusId) -> Result<(u32, u32), NvmlError> {
+            if !self.has_device(pci) {
+                return Err(NvmlError::DeviceNotFound {
+                    pci: pci.to_string(),
+                });
+            }
+            Ok((405, 2250))
         }
 
         fn capture_baseline(&self, pci: &PciBusId) -> Result<NvmlBaseline, NvmlError> {
@@ -1642,5 +1721,132 @@ mod tests {
         assert!(matches!(err, OcError::Backend(_)));
         assert_eq!(*policy_io.bytes.lock().unwrap(), orig_bytes);
         assert_eq!(nvml_ops.0.lock().unwrap().rollbacks.len(), 1);
+    }
+
+    #[test]
+    fn nvml_public_405_810_memlock_succeeds_cleanly_and_unsupported_returns_skipped_unsupported() {
+        let pci = PciBusId::parse("0000:01:00.0").unwrap();
+        let pin = DevicePin {
+            pci_bus_id: pci.clone(),
+            uuid: Some("GPU-NV-PUB".into()),
+        };
+
+        // 1. Public NVML 405 MHz lock succeeds cleanly with populated clock_snapshot & applied_domains.
+        let nvml_ok = Arc::new(MockNvmlOps(Mutex::new(MockNvmlState {
+            owned_pcis: HashMap::from([(pci.clone(), Some("GPU-NV-PUB".into()))]),
+            ..Default::default()
+        })));
+        let backend_ok = InProcessOcBackend {
+            cfg: InProcessOcConfig::default(),
+            force_mclock_810: true,
+            amd_devices: HashMap::new(),
+            nvml: Some(nvml_ok.clone()),
+            adl2: None,
+            nvapi: None,
+            memlock_mgr: Mutex::new(NvmlMemLockManager::new()),
+            mem_policy_io: None,
+        };
+        let base = backend_ok.capture_baseline(&pin).unwrap();
+        let res_405 = backend_ok
+            .apply_oc(
+                &pin,
+                &base,
+                &GpuOcSpec {
+                    lmem_mhz: Some(405),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(res_405.status, OcApplyStatus::Applied);
+        assert_eq!(res_405.applied_lock_mhz, Some(405));
+        assert_eq!(res_405.actual_mem_mhz, Some(405));
+        assert!(res_405.clock_snapshot.unwrap().is_low_memclock());
+        assert!(res_405.applied_domains.unwrap().mem_locked_clocks);
+        assert!(!res_405.applied_domains.unwrap().gpu_locked_clocks);
+
+        let res_810 = backend_ok
+            .apply_oc(
+                &pin,
+                &base,
+                &GpuOcSpec {
+                    lmem_mhz: Some(810),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(res_810.status, OcApplyStatus::Applied);
+        assert_eq!(res_810.applied_lock_mhz, Some(810));
+
+        // 2. When driver reports NotSupported and no custom policy IO is attached, return
+        // SkippedUnsupported with an actionable NVML warning (no internal export-table stub error).
+        let nvml_unsup = Arc::new(MockNvmlOps(Mutex::new(MockNvmlState {
+            owned_pcis: HashMap::from([(pci.clone(), Some("GPU-NV-PUB".into()))]),
+            fail_lmem_public: Some(NvmlError::NotSupported),
+            ..Default::default()
+        })));
+        let backend_unsup = InProcessOcBackend {
+            cfg: InProcessOcConfig::default(),
+            force_mclock_810: false,
+            amd_devices: HashMap::new(),
+            nvml: Some(nvml_unsup),
+            adl2: None,
+            nvapi: None,
+            memlock_mgr: Mutex::new(NvmlMemLockManager::new()),
+            mem_policy_io: None,
+        };
+        let res_unsup = backend_unsup
+            .apply_oc(
+                &pin,
+                &base,
+                &GpuOcSpec {
+                    lmem_mhz: Some(405),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(res_unsup.status, OcApplyStatus::SkippedUnsupported);
+        assert!(res_unsup
+            .warnings
+            .iter()
+            .any(|w| w.contains("nvmlDeviceSetMemoryLockedClocks")));
+        assert!(!res_unsup
+            .warnings
+            .iter()
+            .any(|w| w.contains("nvmlInternalGetExportTable")));
+
+        // 3. LockVerifyMismatch when nvmlDeviceSetMemoryLockedClocks succeeded keeps Applied + tracks mem_locked_clocks.
+        let nvml_mismatch = Arc::new(MockNvmlOps(Mutex::new(MockNvmlState {
+            owned_pcis: HashMap::from([(pci.clone(), Some("GPU-NV-PUB".into()))]),
+            fail_lmem_public: Some(NvmlError::LockVerifyMismatch {
+                expected: 405,
+                observed: 810,
+            }),
+            ..Default::default()
+        })));
+        let backend_mismatch = InProcessOcBackend {
+            cfg: InProcessOcConfig::default(),
+            force_mclock_810: false,
+            amd_devices: HashMap::new(),
+            nvml: Some(nvml_mismatch),
+            adl2: None,
+            nvapi: None,
+            memlock_mgr: Mutex::new(NvmlMemLockManager::new()),
+            mem_policy_io: None,
+        };
+        let res_mm = backend_mismatch
+            .apply_oc(
+                &pin,
+                &base,
+                &GpuOcSpec {
+                    lmem_mhz: Some(405),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(res_mm.status, OcApplyStatus::Applied);
+        assert_eq!(res_mm.applied_lock_mhz, Some(405));
+        assert_eq!(res_mm.actual_mem_mhz, Some(810));
+        assert!(res_mm.applied_domains.unwrap().mem_locked_clocks);
+        assert!(!res_mm.warnings.is_empty());
     }
 }

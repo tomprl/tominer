@@ -256,6 +256,9 @@ fn read_i64_opt(io: &dyn SysfsIo, path: &Path) -> Option<i64> {
 /// 0: 96Mhz *
 /// 1: 456Mhz
 /// ```
+///
+/// Returns `None` when the active line reports `0Mhz *` (e.g. D3/deep-sleep `S: 0Mhz *`) so
+/// clock-gated/idle GPUs honestly report `None` (`null`) rather than fabricated `0`.
 pub fn parse_pp_dpm_active_mhz(content: &str) -> Option<u32> {
     for line in content.lines() {
         if !line.contains('*') {
@@ -267,7 +270,7 @@ pub fn parse_pp_dpm_active_mhz(content: &str) -> Option<u32> {
             let lower = token.to_ascii_lowercase();
             if let Some(num_str) = lower.strip_suffix("mhz") {
                 if let Ok(mhz) = num_str.parse::<u32>() {
-                    return Some(mhz);
+                    return (mhz > 0).then_some(mhz);
                 }
             }
         }
@@ -403,8 +406,14 @@ impl AmdSysfsDevice {
         if let Ok(sclk) = io.read_to_string(&self.device_dir.join("pp_dpm_sclk")) {
             sample.core_clock_mhz = parse_pp_dpm_active_mhz(&sclk);
         }
+        if sample.core_clock_mhz.is_none() {
+            sample.missing_fields.push("core_clock_mhz".to_string());
+        }
         if let Ok(mclk) = io.read_to_string(&self.device_dir.join("pp_dpm_mclk")) {
             sample.mem_clock_mhz = parse_pp_dpm_active_mhz(&mclk);
+        }
+        if sample.mem_clock_mhz.is_none() {
+            sample.missing_fields.push("mem_clock_mhz".to_string());
         }
         if let Some(busy) = read_u64_opt(io, &self.device_dir.join("gpu_busy_percent")) {
             if busy <= 100 {
@@ -571,8 +580,16 @@ impl AmdSysfsDevice {
         hwmon: &Path,
         limit: PowerLimit,
     ) -> Result<u64, AmdSysfsError> {
-        let min_uw = read_u64_opt(io, &hwmon.join("power1_cap_min")).unwrap_or(1_000_000);
-        let max_uw = read_u64_opt(io, &hwmon.join("power1_cap_max")).unwrap_or(1_000_000_000);
+        let max_path = hwmon.join("power1_cap_max");
+        let max_uw = read_u64_opt(io, &max_path)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| AmdSysfsError::Io {
+                path: max_path,
+                detail: "power1_cap_max missing or unreadable; refusing to fabricate fallback power cap".to_string(),
+            })?;
+        let min_uw = read_u64_opt(io, &hwmon.join("power1_cap_min"))
+            .unwrap_or(1_000_000)
+            .min(max_uw);
         let raw_uw = match limit {
             PowerLimit::Watts(w) => u64::from(w) * 1_000_000,
             PowerLimit::Percent(pct) => {
@@ -715,6 +732,69 @@ mod tests {
 
         let mclk = "0: 96Mhz \n1: 456Mhz \n2: 675Mhz *\n3: 1000Mhz \n";
         assert_eq!(parse_pp_dpm_active_mhz(mclk), Some(675));
+
+        // D3 / idle clock-gated state (`S: 0Mhz *`) must report None rather than fabricated 0.
+        let idle_sclk = "S: 0Mhz *\n1: 500Mhz \n2: 2855Mhz \n";
+        assert_eq!(parse_pp_dpm_active_mhz(idle_sclk), None);
+    }
+
+    #[test]
+    fn idle_zero_clocks_and_missing_clocks_recorded_in_missing_fields_and_missing_cap_max_errors() {
+        let dev_dir = PathBuf::from("/mock/card1/device");
+        let hwmon_dir = dev_dir.join("hwmon/hwmon3");
+        let dev = AmdSysfsDevice {
+            card_name: "card1".into(),
+            device_dir: dev_dir.clone(),
+            hwmon_dir: Some(hwmon_dir.clone()),
+            pci_bus_id: PciBusId::parse("09:00.0").unwrap(),
+            vendor_id: AMD_PCI_VENDOR_ID,
+            device_id: Some(0x73df),
+            revision: None,
+            product_name: None,
+            unique_id: None,
+            od_available: false,
+        };
+
+        let state = Arc::new(Mutex::new(MockSysfsState::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert(hwmon_dir.join("temp1_input"), "38000\n".into());
+            st.files
+                .insert(hwmon_dir.join("power1_average"), "9000000\n".into());
+            // D3 idle sclk ("S: 0Mhz *") and absent mclk file.
+            st.files.insert(
+                dev_dir.join("pp_dpm_sclk"),
+                "S: 0Mhz *\n1: 500Mhz \n2: 2855Mhz \n".into(),
+            );
+            st.files
+                .insert(hwmon_dir.join("power1_cap"), "211000000\n".into());
+            st.files
+                .insert(hwmon_dir.join("power1_cap_default"), "211000000\n".into());
+            st.files
+                .insert(hwmon_dir.join("power1_cap_min"), "150000000\n".into());
+            // Intentionally omit `power1_cap_max`!
+        }
+        let io = MockSysfsIo(state.clone());
+
+        let sample = dev.read_sensors_with(&io);
+        assert_eq!(sample.core_clock_mhz, None);
+        assert_eq!(sample.mem_clock_mhz, None);
+        assert!(sample.missing_fields.contains(&"core_clock_mhz".to_string()));
+        assert!(sample.missing_fields.contains(&"mem_clock_mhz".to_string()));
+        assert_eq!(sample.power_max_w, None);
+
+        // Power limit apply must fail cleanly when power1_cap_max is unreadable rather than
+        // fabricating a 1000 W ceiling.
+        let baseline = dev.capture_baseline(&io);
+        let req = AmdOcRequest {
+            power_limit: Some(PowerLimit::Watts(250)),
+            ..Default::default()
+        };
+        let err = dev.apply_oc_transaction(&io, &baseline, &req).unwrap_err();
+        assert!(
+            matches!(err, AmdSysfsError::Io { ref detail, .. } if detail.contains("power1_cap_max")),
+            "expected power1_cap_max Io error, got: {err:?}"
+        );
     }
 
     #[test]
