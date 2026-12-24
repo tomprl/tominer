@@ -4,6 +4,30 @@ All notable changes to **`tominer`** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-24
+
+### Added
+- **Optional `self-contained` single-binary build:** Added `--features self-contained` (plus `xtask build-release --self-contained` and `xtask package-release --self-contained`) to embed zstd-compressed `.prlkb` kernel bundles directly inside `tominer`.
+- **Stratum V2 proof-encoding override & auto-recovery (`#1`):** Added `--proof-encoding` / `TOMINER_PROOF_ENCODING` / `[pool] proof_encoding` (`auto`, `raw`, `gzip`, `zstd`, or comma-separated per-pool values) for V2 pools that omit `"encoding"` in `mining.authorize`, plus automatic compression-mismatch detection and immediate reconnect in `auto` mode (e.g., HeroMiners `plain_proof gunzip failed: Z_DATA_ERROR`).
+- **CUDA hybrid `clang++` PTX probing & opt-out (`#2`):** `xtask build-kernels --vendor cuda` now probes each unique PTX target upfront and automatically falls back to `nvcc` for targets unsupported by the host `clang++` (e.g., Visual Studio 2022 LLVM 19 lacking `sm_120a`), and adds `--no-clang-ptx` and `TOMINER_CLANG=none/off/0/false/empty` opt-outs.
+
+### Performance & VRAM
+- **Bounded streaming GPU Merkle tree folding (`H2`):** Replaced unstreamed `446.25 MiB` `Gen16x12` Merkle workspace allocations with bounded slab folding (`MERKLE_STREAM_SLAB_LEAVES = 524,288`, `<= 28 MiB` peak GPU workspace), aligned `estimate_vram_bytes` with real peak usage, and verified bit-for-bit parity against CPU `pow_ref` across `DefaultArch`, `Gen8x16`, and `Gen16x12`.
+
+### Fixed
+- **Critical GPU, kernel, and watchdog defects:**
+  - Fixed deterministic double `hipModuleUnload` in `HipDevice::drop` (`tominer-hal`).
+  - Fixed LDS write-after-read race in AMD RDNA4 Wave64 packed WMMA (`prl_gemm_rdna4_wmma_w64_strided_8x16`), cutting VGPRs `183 -> 175` with zero spills.
+  - Fixed `exit 74` freeze-watchdog deadlock in both shared and `--isolate-gpus` modes via bounded GPU/`ProofWorker` joins off the Tokio blocking pool, `rt.shutdown_background()`, and supervisor/broker `FreezeReport` grace-kill deadlines.
+- **Safety, OC lifecycle, networking, and FFI:**
+  - Reordered shutdown, reload, and emergency thermal teardown so GPU compute stops strictly before OC rollback; added Unix `SIGTERM` handling in shared and isolated workers.
+  - Fixed `tominer tune --apply` OC retention (`KeepOnDisconnect` + `OcController::drop` disarming), `--gpu-reset-oc` persisted baseline recovery over `tominer-oc-helper`, and `405/810` MHz memory clock locking via sanctioned NVML `nvmlDeviceSetMemoryLockedClocks` with clearer Windows NVAPI/ADL2 read-only diagnostics.
+  - Fixed OS DNS leak under `--dns-over-https strict` with hostname `--proxy`, offloaded blocking broker watchdog/reboot hooks via `spawn_blocking`, hardened hook execution with process-group/Job-Object tree termination and bounded pipe draining, fixed CUDA 12.4 `phGraph_out` FFI readback + removed the 1-arg `cuStreamBeginCapture` fallback, and added `#error` + `nvcc >= 12.4` guards for `prl_gemm_cond_control`.
+- **Security, protocol, API, and reliability:**
+  - Hardened Windows DLL loading (`LOAD_LIBRARY_SEARCH_SYSTEM32`), removed the `bincode` crate in favor of a zero-unsafe wire-compatible `PlainProof` codec, fixed async DMA use-after-return, and hardened `tominer-oc-helper` (bounded concurrent connections, client I/O timeouts, supplementary-group `SO_PEERCRED`, ancestor directory checks).
+  - Fixed multithreaded `std::env::set_var` UB with single-threaded pre-runtime CUDA env pinning, `current_job_gen` `fetch_max` monotonicity, proactive `ProofWorker` rotation timestamping, non-aborting `mining.set_difficulty` hit draining, `(seed_hex, difficulty)` `pearl.challenge` deduplication + `clean_jobs` eviction, cached async native TLS roots & DoH task cleanup, and `ProofEncodingMismatch` failover handling.
+  - Synced live `/control/oc` fixed/auto/reset fan mutations with `SafetyLoop`, offloaded blocking API overlay/OC I/O via `spawn_blocking`, fixed `DELETE /config/overlay?part=oc` capability scoping, added HTTP connection/concurrency/header/request timeouts, wired `with_config_validator`, added concurrent Windows loopback IPC auth + `SO_EXCLUSIVEADDRUSE`, fixed isolated respawn OC re-apply, fixed rolling `1m`/`15m`/`1h`/`6h` hashrate windows and CLI provenance precedence, upgraded `tominer tune` to benchmark the production `GpuExecutionPipeline`, added PE32+ import-table DLL auditing in `xtask`, updated `deploy/` manifests, and bumped dependencies (`serde` `1.0.230`, `serde_json` `1.0.157`, `pin-project-lite` `0.2.19`).
+
 ## [1.1.2] - 2026-11-26
 
 ### Performance & VRAM
