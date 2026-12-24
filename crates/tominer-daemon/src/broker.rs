@@ -69,6 +69,11 @@ use crate::supervisor::{
 use crate::tips;
 use crate::worker::build_mining_stats_payload;
 
+struct PendingDelayedReapply {
+    handle: JoinHandle<()>,
+    cancelled: Arc<AtomicBool>,
+}
+
 struct ManagedSlot {
     slot_idx: usize,
     pci: String,
@@ -97,6 +102,16 @@ struct ManagedSlot {
     freeze_kill_deadline: Option<Instant>,
     forced_freeze_kill: bool,
     needs_oc_reapply: bool,
+    pending_delayed_reapply: Option<PendingDelayedReapply>,
+}
+
+impl ManagedSlot {
+    fn abort_pending_delayed_reapply(&mut self) {
+        if let Some(pending) = self.pending_delayed_reapply.take() {
+            pending.cancelled.store(true, Ordering::Release);
+            pending.handle.abort();
+        }
+    }
 }
 
 enum BrokerIpcEvent {
@@ -354,6 +369,7 @@ async fn run_isolated_broker_async(
                 freeze_kill_deadline: None,
                 forced_freeze_kill: false,
                 needs_oc_reapply: false,
+                pending_delayed_reapply: None,
             }
         })
         .collect();
@@ -702,12 +718,11 @@ async fn run_isolated_broker_async(
         let mut emergency_thermal_shutdown = false;
         let mut exit_code_override: Option<i32> = None;
         let mut hook_tasks: Vec<JoinHandle<()>> = Vec::new();
-        let mut delayed_reapply_tasks: Vec<JoinHandle<()>> = Vec::new();
 
         'broker_epoch: loop {
             tokio::select! {
                 Some(ev) = ipc_event_rx.recv() => {
-                    if let Some(ready_pci) = handle_ipc_event(
+                    if let Some(ready_slot_idx) = handle_ipc_event(
                         ev,
                         &mut slots,
                         &snapshot,
@@ -719,19 +734,12 @@ async fn run_isolated_broker_async(
                         session_salt,
                         &mut pending_challenges,
                     ) {
-                        // M5: Respawned isolated worker reported ready after single-GPU fault/freeze;
-                        // re-apply its configured per-GPU OC asynchronously via FIFO OcBackgroundRunner.
-                        if cfg.gpu_core_delay_secs == 0 {
-                            oc_runner.enqueue_reapply_device(ready_pci, true);
-                        } else {
-                            oc_runner.enqueue_reapply_device(ready_pci.clone(), false);
-                            let delay = Duration::from_secs(cfg.gpu_core_delay_secs);
-                            let oc_bg = Arc::clone(&oc_runner);
-                            delayed_reapply_tasks.push(tokio::spawn(async move {
-                                tokio::time::sleep(delay).await;
-                                oc_bg.enqueue_delayed_core_device(ready_pci);
-                            }));
-                        }
+                        schedule_slot_oc_reapply(
+                            &mut slots,
+                            ready_slot_idx,
+                            cfg.gpu_core_delay_secs,
+                            &oc_runner,
+                        );
                     }
                 }
 
@@ -819,7 +827,15 @@ async fn run_isolated_broker_async(
                 _ = hashrate_window_tick.tick() => {
                     tick_rig_hashrate_windows(&snapshot, &rig_hashrate_windows);
                     hook_tasks.retain(|h| !h.is_finished());
-                    delayed_reapply_tasks.retain(|h| !h.is_finished());
+                    for slot in &mut slots {
+                        if slot
+                            .pending_delayed_reapply
+                            .as_ref()
+                            .is_some_and(|p| p.handle.is_finished())
+                        {
+                            slot.pending_delayed_reapply = None;
+                        }
+                    }
                 }
 
                 _ = safety_tick.tick() => {
@@ -917,8 +933,9 @@ async fn run_isolated_broker_async(
 
                     for (idx, wait_res) in exited_indices {
                         // Drain any trailing IPC frames (e.g. FaultReport/FreezeReport/VerifiedShare)
-                        // emitted immediately before process exit.
-                        drain_slot_ipc_before_reap(
+                        // emitted immediately before process exit, while preserving any sibling GPU's
+                        // `WorkerReady` OC re-apply notification that arrives during the drain window.
+                        let ready_reapply_slots = drain_slot_ipc_before_reap(
                             idx,
                             slots[idx].worker_gen,
                             &mut ipc_event_rx,
@@ -933,9 +950,20 @@ async fn run_isolated_broker_async(
                             &mut pending_challenges,
                         )
                         .await;
+                        for ready_idx in ready_reapply_slots {
+                            if ready_idx != idx {
+                                schedule_slot_oc_reapply(
+                                    &mut slots,
+                                    ready_idx,
+                                    cfg.gpu_core_delay_secs,
+                                    &oc_runner,
+                                );
+                            }
+                        }
 
                         let was_forced_freeze_kill = {
                             let slot = &mut slots[idx];
+                            slot.abort_pending_delayed_reapply();
                             slot.child = None;
                             #[cfg(windows)]
                             {
@@ -1202,8 +1230,8 @@ async fn run_isolated_broker_async(
         if let Some(ref mut guard) = hotkeys_guard {
             guard.stop();
         }
-        for t in delayed_reapply_tasks.drain(..) {
-            t.abort();
+        for slot in &mut slots {
+            slot.abort_pending_delayed_reapply();
         }
 
         if let Some(code) = exit_code_override {
@@ -1303,12 +1331,50 @@ async fn run_isolated_broker_async(
                 }
             }
             for slot in &mut slots {
+                slot.abort_pending_delayed_reapply();
+                slot.needs_oc_reapply = false;
                 if !slot.retired {
                     slot.cleanly_exited = false;
                     slot.vram_quarantine_required = false;
                 }
             }
         }
+    }
+}
+
+/// Schedules per-GPU OC re-application (M5) when a respawned isolated worker reports ready,
+/// tracking any `--gpu-core-delay` timer directly on the [`ManagedSlot`] so slot exit, fault,
+/// retirement, respawn, or broker shutdown immediately aborts it.
+fn schedule_slot_oc_reapply(
+    slots: &mut [ManagedSlot],
+    slot_idx: usize,
+    gpu_core_delay_secs: u64,
+    oc_runner: &Arc<hwmon_wiring::OcBackgroundRunner>,
+) {
+    let Some(slot) = slots.get_mut(slot_idx) else {
+        return;
+    };
+    if slot.retired || slot.child.is_none() {
+        slot.abort_pending_delayed_reapply();
+        return;
+    }
+    slot.abort_pending_delayed_reapply();
+    let ready_pci = slot.pci_bus_id.clone();
+    if gpu_core_delay_secs == 0 {
+        oc_runner.enqueue_reapply_device(ready_pci, true);
+    } else {
+        oc_runner.enqueue_reapply_device(ready_pci.clone(), false);
+        let delay = Duration::from_secs(gpu_core_delay_secs);
+        let oc_bg = Arc::clone(oc_runner);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_task = Arc::clone(&cancelled);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if !cancelled_task.load(Ordering::Acquire) {
+                oc_bg.enqueue_delayed_core_device(ready_pci);
+            }
+        });
+        slot.pending_delayed_reapply = Some(PendingDelayedReapply { handle, cancelled });
     }
 }
 
@@ -1324,7 +1390,7 @@ fn handle_ipc_event(
     last_params: &PearlMiningParams,
     session_salt: u8,
     pending_challenges: &mut HashMap<u64, PendingChallenge>,
-) -> Option<PciBusId> {
+) -> Option<usize> {
     match ev {
         BrokerIpcEvent::Eof {
             slot_idx,
@@ -1350,9 +1416,9 @@ fn handle_ipc_event(
             match body {
                 WorkerToSupervisor::WorkerReady { devices, .. } => {
                     slot.ready = true;
-                    let reapply_pci = if slot.needs_oc_reapply {
+                    let reapply_slot = if slot.needs_oc_reapply {
                         slot.needs_oc_reapply = false;
-                        Some(slot.pci_bus_id.clone())
+                        Some(slot.slot_idx)
                     } else {
                         None
                     };
@@ -1427,7 +1493,7 @@ fn handle_ipc_event(
                     if let Some(job) = active_job {
                         send_assign_job_to_slot(slot, job, session_salt);
                     }
-                    reapply_pci
+                    reapply_slot
                 }
 
                 WorkerToSupervisor::TelemetryHeartbeat {
@@ -1667,7 +1733,8 @@ async fn drain_slot_ipc_before_reap(
     last_params: &PearlMiningParams,
     session_salt: u8,
     pending_challenges: &mut HashMap<u64, PendingChallenge>,
-) {
+) -> Vec<usize> {
+    let mut ready_reapply_slots = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
     while slots
         .get(slot_idx)
@@ -1675,7 +1742,7 @@ async fn drain_slot_ipc_before_reap(
     {
         match tokio::time::timeout_at(deadline, ipc_event_rx.recv()).await {
             Ok(Some(ev)) => {
-                let _ = handle_ipc_event(
+                if let Some(ready_idx) = handle_ipc_event(
                     ev,
                     slots,
                     snapshot,
@@ -1686,11 +1753,14 @@ async fn drain_slot_ipc_before_reap(
                     last_params,
                     session_salt,
                     pending_challenges,
-                );
+                ) {
+                    ready_reapply_slots.push(ready_idx);
+                }
             }
             _ => break,
         }
     }
+    ready_reapply_slots
 }
 
 fn dispatch_challenge(
@@ -1886,6 +1956,7 @@ fn spawn_slot(
     reconfig_timestamps: &[Instant],
     ipc_event_tx: &mpsc::UnboundedSender<BrokerIpcEvent>,
 ) -> io::Result<()> {
+    slot.abort_pending_delayed_reapply();
     let sup_pid = std::process::id();
     let safe_pci = slot.pci.replace([':', '.'], "_");
     let fault_report_path = cfg
@@ -2167,6 +2238,7 @@ async fn terminate_all_slots(slots: &mut [ManagedSlot], reason: ShutdownReason) 
     }
 
     for slot in slots.iter_mut() {
+        slot.abort_pending_delayed_reapply();
         if let Some(mut child) = slot.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -2280,5 +2352,146 @@ mod tests {
     fn b3_broker_select_rig_reported_hs_prefers_aggregate_total() {
         assert_eq!(select_rig_reported_hs(185e12, 62e12), 185e12);
         assert_eq!(select_rig_reported_hs(0.0, 62e12), 62e12);
+    }
+
+    #[test]
+    fn m5_drain_preserves_sibling_oc_reapply_and_abort_cancels_pending_delayed_reapply() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pci0 = PciBusId::parse("0000:01:00.0").unwrap();
+            let pci1 = PciBusId::parse("0000:09:00.0").unwrap();
+            let mk_slot = |idx: usize, pci_bus_id: PciBusId, worker_gen: u64, needs_reapply: bool| {
+                ManagedSlot {
+                    slot_idx: idx,
+                    pci: pci_bus_id.as_str().to_string(),
+                    pci_bus_id,
+                    worker_gen,
+                    child: None,
+                    #[cfg(windows)]
+                    _job: None,
+                    ipc_tx: None,
+                    ipc_reader_open: true,
+                    ipc_tasks: Vec::new(),
+                    fault_report_path: std::path::PathBuf::new(),
+                    freeze_report_path: std::path::PathBuf::new(),
+                    spawned_at: Instant::now(),
+                    fault_count: 0,
+                    freeze_count: 0,
+                    restart_epoch: 0,
+                    vram_quarantine_required: false,
+                    retired: false,
+                    cleanly_exited: false,
+                    ready: false,
+                    last_hashrate_hs: 0.0,
+                    last_sent_pause_mask: 0,
+                    last_ipc_fault_pci: None,
+                    last_ipc_freeze_pci: None,
+                    freeze_kill_deadline: None,
+                    forced_freeze_kill: false,
+                    needs_oc_reapply: needs_reapply,
+                    pending_delayed_reapply: None,
+                }
+            };
+
+            let mut slots = vec![
+                mk_slot(0, pci0.clone(), 1, false),
+                mk_slot(1, pci1.clone(), 2, true),
+            ];
+            let pause_table = Arc::new(RigPauseTable::new([pci0.clone(), pci1.clone()]));
+            let pool_cfg = PoolManagerConfig::from_resolved(
+                &resolve_config_with_ext(
+                    &CliOverrides {
+                        urls: Some(vec!["stratum+tcp://127.0.0.1:1".to_string()]),
+                        user: Some("prl1qtest".to_string()),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    None,
+                    &EnvConfig::default(),
+                )
+                .unwrap(),
+            );
+            let (pool_handle, pool_task) = PoolManager::spawn(pool_cfg).unwrap();
+            let snapshot = Arc::new(ArcSwap::from_pointee(RigRuntimeSnapshot::new(
+                "test",
+                PoolRuntimeSnapshot {
+                    url: "stratum+tcp://127.0.0.1:1".into(),
+                    ping_ms: None,
+                    difficulty: None,
+                    connected: false,
+                    user: "prl1qtest".into(),
+                    wallet: "prl1qtest".into(),
+                    worker: String::new(),
+                    index: 0,
+                    pools: vec!["stratum+tcp://127.0.0.1:1".into()],
+                },
+                vec![],
+            )));
+            let rig_windows = Arc::new(Mutex::new(RigHashrateWindows::new()));
+            let mut pending_challenges = HashMap::new();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+
+            // Sibling slot 1 emits WorkerReady right before exiting slot 0 hits EOF.
+            tx.send(BrokerIpcEvent::Message {
+                slot_idx: 1,
+                worker_gen: 2,
+                body: WorkerToSupervisor::WorkerReady {
+                    worker_pid: 4242,
+                    devices: vec![],
+                },
+            })
+            .unwrap();
+            tx.send(BrokerIpcEvent::Eof {
+                slot_idx: 0,
+                worker_gen: 1,
+            })
+            .unwrap();
+
+            let ready = drain_slot_ipc_before_reap(
+                0,
+                1,
+                &mut rx,
+                &mut slots,
+                &snapshot,
+                &rig_windows,
+                &pause_table,
+                &pool_handle,
+                None,
+                &PearlMiningParams::default_arch(),
+                0,
+                &mut pending_challenges,
+            )
+            .await;
+            assert_eq!(ready, vec![1], "sibling WorkerReady OC re-apply must not be dropped during drain");
+            assert!(!slots[1].needs_oc_reapply);
+
+            // Verify abort_pending_delayed_reapply cancels an armed delay task before it fires.
+            let fired = Arc::new(AtomicBool::new(false));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let fired_c = Arc::clone(&fired);
+            let cancelled_c = Arc::clone(&cancelled);
+            slots[1].pending_delayed_reapply = Some(PendingDelayedReapply {
+                handle: tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    if !cancelled_c.load(Ordering::Acquire) {
+                        fired_c.store(true, Ordering::Release);
+                    }
+                }),
+                cancelled,
+            });
+            slots[1].abort_pending_delayed_reapply();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !fired.load(Ordering::Acquire),
+                "aborted delayed-core reapply must not fire after slot exit/retirement"
+            );
+
+            pool_handle.shutdown(Duration::from_millis(50));
+            let _ = tokio::time::timeout(Duration::from_secs(1), pool_task).await;
+        });
     }
 }

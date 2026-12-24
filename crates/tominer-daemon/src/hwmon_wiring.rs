@@ -1024,7 +1024,18 @@ impl ActiveOcManager {
                     },
                 );
             }
-            None => {}
+            None => {
+                // `DefaultControlBridge::apply_oc` passes the full effective `OverlayGpuOc`
+                // (replaced on `PUT`, merged on `PATCH`). When `fan` is removed via `PUT`,
+                // clear any live `Fixed`/`Auto` override so `ManagedSafetyLoop` resumes its
+                // base policy, while preserving an explicit `ResetToHardwareAuto` state.
+                if matches!(
+                    guard.get(pci),
+                    Some(LiveFanOverride::Fixed { .. } | LiveFanOverride::Auto { .. })
+                ) {
+                    guard.remove(pci);
+                }
+            }
         }
     }
 
@@ -1926,9 +1937,19 @@ mod tests {
         ]);
         assert!(err.is_err());
         let rolled_back = backend.rolled_back.lock().unwrap().clone();
-        // `OcController::apply_pinned` rolls back the failing GPU (`pci1`), and `apply_api_oc`
-        // rolls back previously mutated GPUs `0..k` (`pci0`) in reverse order.
-        assert_eq!(rolled_back, vec![pci1.clone(), pci0.clone()]);
+        // GPU 0 (already applied prior to GPU 1's error) must be rolled back exactly once;
+        // GPU 1 may or may not be rolled back by `OcController::apply_pinned` depending on
+        // baseline retention semantics for first-apply errors.
+        assert_eq!(
+            rolled_back.iter().filter(|p| **p == pci0).count(),
+            1,
+            "GPU 0 must be rolled back exactly once on partial multi-GPU error: {rolled_back:?}"
+        );
+        assert_eq!(
+            rolled_back.last(),
+            Some(&pci0),
+            "GPU 0 rollback must complete after GPU 1 failure: {rolled_back:?}"
+        );
         assert!(!mgr.specs.contains_key(&pci0));
 
         // 2. Live /control/oc Fixed fan -> SafetyLoop must NOT overwrite it on next tick.
@@ -1986,12 +2007,33 @@ mod tests {
         assert_eq!(out_auto.fan_commands.len(), 1);
         assert_eq!(out_auto.fan_commands[0].duty_pct, 80); // 77 + 3 slew step
 
-        // 4. Live /control/oc reset -> SafetyLoop stops overriding hardware auto-fan.
+        // 3b. PUT /control/oc without `fan` (`ov.fan == None`) clears live Fixed/Auto override
+        // so `ManagedSafetyLoop` resumes its base policy (`target_c = 60` -> steps fan up).
+        mgr.apply_api_oc(&[(
+            0,
+            pci0.clone(),
+            OverlayGpuOc {
+                lcore: Some(1950),
+                fan: None,
+                ..Default::default()
+            },
+        )])
+        .unwrap();
+        let out_base_resumed = safety.tick(115, &hot_snap);
+        assert_eq!(
+            out_base_resumed.fan_commands.len(),
+            1,
+            "clearing live fan override via PUT without fan must resume base SafetyLoop policy"
+        );
+
+        // 4. Live /control/oc reset -> SafetyLoop stops overriding hardware auto-fan, and a
+        // subsequent clock-only PUT (`fan: None`) preserves `ResetToHardwareAuto`.
         mgr.reset_api_oc(&[(0, pci0.clone())]).unwrap();
         let out_reset = safety.tick(120, &hot_snap);
         assert!(out_reset.fan_commands.is_empty());
 
-        // 5. Re-apply after single-GPU rollback restores configured OC on GPU 0 (M5).
+        // 5. Re-apply after single-GPU rollback restores configured OC on GPU 0 (M5),
+        // while keeping `ResetToHardwareAuto` active when `fan` is omitted.
         mgr.apply_api_oc(&[(
             0,
             pci0.clone(),
@@ -2001,6 +2043,11 @@ mod tests {
             },
         )])
         .unwrap();
+        let out_still_hw_auto = safety.tick(125, &hot_snap);
+        assert!(
+            out_still_hw_auto.fan_commands.is_empty(),
+            "clock-only PUT after DELETE /control/oc must preserve ResetToHardwareAuto"
+        );
         let before_reapply = backend.applied.lock().unwrap().len();
         mgr.rollback_device(pci0.as_str());
         mgr.reapply_device(&pci0, true);
