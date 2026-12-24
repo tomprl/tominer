@@ -20,6 +20,8 @@ pub const PRLKB_HEADER_SIZE: usize = 64;
 pub const PRLKB_FOOTER_SIZE: usize = 48;
 /// Required payload alignment boundary (64 bytes).
 pub const PRLKB_PAYLOAD_ALIGN: usize = 64;
+/// Maximum allowed `.prlkb` bundle file size (`256 MiB`).
+pub const PRLKB_MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum allowed canonical JSON manifest size (65,536 bytes).
 pub const PRLKB_MAX_MANIFEST_LEN: usize = 65_536;
 /// Maximum allowed entries in a single `.prlkb` bundle.
@@ -152,6 +154,13 @@ impl VerifiedBundle {
     /// Parses and strictly verifies a `.prlkb` bundle from raw bytes, enforcing all 5
     /// integrity rules from Doc 03 §3.1.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HalError> {
+        if (bytes.len() as u64) > PRLKB_MAX_BUNDLE_BYTES {
+            return Err(HalError::BundleCorrupt(format!(
+                "bundle too large: {} bytes (maximum {})",
+                bytes.len(),
+                PRLKB_MAX_BUNDLE_BYTES
+            )));
+        }
         let min_len = PRLKB_HEADER_SIZE + PRLKB_FOOTER_SIZE;
         if bytes.len() < min_len {
             return Err(HalError::BundleCorrupt(format!(
@@ -369,9 +378,31 @@ impl VerifiedBundle {
         })
     }
 
-    /// Reads and verifies a `.prlkb` bundle from disk.
+    /// Reads and verifies a `.prlkb` bundle from disk, rejecting files larger than
+    /// [`PRLKB_MAX_BUNDLE_BYTES`] (`256 MiB`) before allocating memory.
     pub fn from_file(path: &Path) -> Result<Self, HalError> {
-        let data = fs::read(path)?;
+        use std::io::Read;
+
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if meta.len() > PRLKB_MAX_BUNDLE_BYTES {
+            return Err(HalError::BundleCorrupt(format!(
+                "bundle file '{}' too large: {} bytes (maximum {} bytes)",
+                path.display(),
+                meta.len(),
+                PRLKB_MAX_BUNDLE_BYTES
+            )));
+        }
+        let mut data = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+        file.take(PRLKB_MAX_BUNDLE_BYTES + 1)
+            .read_to_end(&mut data)?;
+        if (data.len() as u64) > PRLKB_MAX_BUNDLE_BYTES {
+            return Err(HalError::BundleCorrupt(format!(
+                "bundle file '{}' grew past maximum {} bytes while reading",
+                path.display(),
+                PRLKB_MAX_BUNDLE_BYTES
+            )));
+        }
         Self::from_bytes(&data)
     }
 
@@ -936,5 +967,34 @@ mod tests {
         let err = build_bundle("bad-ptx", HOST_OS_ABI_PORTABLE, 0, &inputs)
             .expect_err("interior NUL byte in PTX must be rejected");
         assert!(matches!(err, HalError::BundleCorrupt(_)));
+    }
+
+    #[test]
+    fn from_file_rejects_oversized_bundle_before_reading() {
+        let dir = std::env::temp_dir().join(format!(
+            "tominer-hal-bundle-size-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let oversized = dir.join("oversized.prlkb");
+        let f = fs::File::create(&oversized).expect("create sparse file");
+        f.set_len(PRLKB_MAX_BUNDLE_BYTES + 1)
+            .expect("set_len sparse file");
+        drop(f);
+
+        let err = VerifiedBundle::from_file(&oversized)
+            .expect_err("bundle file exceeding PRLKB_MAX_BUNDLE_BYTES must be rejected");
+        assert!(matches!(err, HalError::BundleCorrupt(_)));
+
+        let valid_path = dir.join("valid.prlkb");
+        let raw = build_bundle("valid-file-test", HOST_OS_ABI_PORTABLE, 0, &sample_inputs())
+            .expect("build_bundle");
+        fs::write(&valid_path, &raw).expect("write valid bundle");
+        let verified = VerifiedBundle::from_file(&valid_path).expect("from_file valid bundle");
+        assert_eq!(verified.entries().len(), 3);
+
+        let _ = fs::remove_file(&oversized);
+        let _ = fs::remove_file(&valid_path);
+        let _ = fs::remove_dir(&dir);
     }
 }

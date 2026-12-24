@@ -72,10 +72,9 @@ extern "C" __global__ void prl_gemm_cond_control(
         }
     }
 
-#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
+#if defined(__NVCC__) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
     cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(cond_handle), cont);
 #else
-    (void)cond_handle;
-    (void)cont;
+#error "prl_gemm_cond_control requires nvcc >= 12.4 with cudaGraphSetConditional support; refusing to compile no-op loop control"
 #endif
 }

@@ -2619,57 +2619,62 @@ void prl_gemm_rdna4_wmma_w64_strided_8x16(
         acc[m_i][3] = {0, 0, 0, 0};
     }
 
-    auto compute_4m = [&](uint32_t st, uint32_t m_start, const uint4 bq[4]) {
+    auto compute_2m_regs = [&](uint32_t m0, uint4 a0, uint4 a1, const uint4 bq[4]) __attribute__((always_inline)) {
+        uint32_t m1 = m0 + 1u;
+        __builtin_amdgcn_sched_barrier(0);
+        // Last-loaded-first (`a1` before `a0`, `bq[3]` before `bq[0]`): ONE combined
+        // `s_wait_loadcnt_dscnt` / `s_wait_dscnt` retires all 4 `bq` + both `a0, a1` at once!
         #pragma unroll
-        for (uint32_t pair = 0u; pair < 2u; ++pair) {
-            uint32_t m0 = m_start + (pair << 1);
-            uint32_t m1 = m0 + 1u;
-            uint4 a0 = s_mem.a_stage[st][wm][(m0 << 6) + b_idx_u4];
-            uint4 a1 = s_mem.a_stage[st][wm][(m1 << 6) + b_idx_u4];
-            __builtin_amdgcn_sched_barrier(0);
-            // Last-loaded-first (`a1` before `a0`, `bq[3]` before `bq[0]`): ONE combined
-            // `s_wait_loadcnt_dscnt` / `s_wait_dscnt` retires all 4 `bq` + both `a0, a1` at once!
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].x), true, static_cast<int32_t>(a1.x), acc[m1][n_i], false);
-            }
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].x), true, static_cast<int32_t>(a0.x), acc[m0][n_i], false);
-            }
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].y), true, static_cast<int32_t>(a1.y), acc[m1][n_i], false);
-            }
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].y), true, static_cast<int32_t>(a0.y), acc[m0][n_i], false);
-            }
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].z), true, static_cast<int32_t>(a1.z), acc[m1][n_i], false);
-            }
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].z), true, static_cast<int32_t>(a0.z), acc[m0][n_i], false);
-            }
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].w), true, static_cast<int32_t>(a1.w), acc[m1][n_i], false);
-            }
-            #pragma unroll
-            for (int n_i = 3; n_i >= 0; --n_i) {
-                acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
-                    true, static_cast<int32_t>(bq[n_i].w), true, static_cast<int32_t>(a0.w), acc[m0][n_i], false);
-            }
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].x), true, static_cast<int32_t>(a1.x), acc[m1][n_i], false);
         }
+        #pragma unroll
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].x), true, static_cast<int32_t>(a0.x), acc[m0][n_i], false);
+        }
+        #pragma unroll
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].y), true, static_cast<int32_t>(a1.y), acc[m1][n_i], false);
+        }
+        #pragma unroll
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].y), true, static_cast<int32_t>(a0.y), acc[m0][n_i], false);
+        }
+        #pragma unroll
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].z), true, static_cast<int32_t>(a1.z), acc[m1][n_i], false);
+        }
+        #pragma unroll
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].z), true, static_cast<int32_t>(a0.z), acc[m0][n_i], false);
+        }
+        #pragma unroll
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m1][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].w), true, static_cast<int32_t>(a1.w), acc[m1][n_i], false);
+        }
+        #pragma unroll
+        for (int n_i = 3; n_i >= 0; --n_i) {
+            acc[m0][n_i] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(
+                true, static_cast<int32_t>(bq[n_i].w), true, static_cast<int32_t>(a0.w), acc[m0][n_i], false);
+        }
+    };
+
+    auto compute_2m = [&](uint32_t st, uint32_t m0, const uint4 bq[4]) __attribute__((always_inline)) {
+        uint4 a0 = s_mem.a_stage[st][wm][(m0 << 6) + b_idx_u4];
+        uint4 a1 = s_mem.a_stage[st][wm][((m0 + 1u) << 6) + b_idx_u4];
+        compute_2m_regs(m0, a0, a1, bq);
+    };
+
+    auto compute_4m = [&](uint32_t st, uint32_t m_start, const uint4 bq[4]) __attribute__((always_inline)) {
+        compute_2m(st, m_start, bq);
+        compute_2m(st, m_start + 2u, bq);
     };
 
     auto fold_and_update_jp = [&](uint32_t& s_idx) __attribute__((always_inline)) {
@@ -2712,12 +2717,20 @@ void prl_gemm_rdna4_wmma_w64_strided_8x16(
 
         store_a_lds(1u, 1u, ga1_h0);
         store_a_lds(1u, 0u, ga0_h0);
+        compute_2m(0u, 4u, b_cur); // 32 WMMAs consuming m=4..5 from `a_stage[0]` before signaling
+
+        // Issue final `a_stage[0]` LDS reads (`m=6..7`) BEFORE signaling so `s_wait_dscnt 0`
+        // inside `prl_gfx12_split_barrier_signal()` drains ALL `a_stage[0]` reads and `a_stage[1]`
+        // writes prior to `s_barrier_signal -1`, preventing WAR hazards when Half 1 overwrites `a_stage[0]`.
+        uint4 a6_h0 = s_mem.a_stage[0u][wm][(6u << 6) + b_idx_u4];
+        uint4 a7_h0 = s_mem.a_stage[0u][wm][(7u << 6) + b_idx_u4];
+        __builtin_amdgcn_sched_barrier(0);
         prl_gfx12_split_barrier_signal();
 
         uint4 b_nxt[4];
         load_b_quad(b_base, 4096u, b_nxt);
 
-        compute_4m(0u, 4u, b_cur); // 64 WMMAs hiding BOTH `b_nxt` AND split barrier (`b_cur` dies!)
+        compute_2m_regs(6u, a6_h0, a7_h0, b_cur); // 32 WMMAs hiding `b_nxt` AND split barrier (`b_cur` dies!)
         __builtin_amdgcn_sched_barrier(0); // force `b_cur` (16 VGPRs) to die BEFORE Half 1's loads!
         prl_gfx12_split_barrier_wait();
 
@@ -2732,11 +2745,18 @@ void prl_gemm_rdna4_wmma_w64_strided_8x16(
 
         store_a_lds(0u, 1u, ga1_h1);
         store_a_lds(0u, 0u, ga0_h1);
+        compute_2m(1u, 4u, b_nxt); // 32 WMMAs consuming m=4..5 from `a_stage[1]` before signaling
+
+        // Issue final `a_stage[1]` LDS reads (`m=6..7`) BEFORE signaling so `s_wait_dscnt 0`
+        // drains ALL `a_stage[1]` reads and `a_stage[0]` writes before next Half 0 overwrites `a_stage[1]`.
+        uint4 a6_h1 = s_mem.a_stage[1u][wm][(6u << 6) + b_idx_u4];
+        uint4 a7_h1 = s_mem.a_stage[1u][wm][(7u << 6) + b_idx_u4];
+        __builtin_amdgcn_sched_barrier(0);
         prl_gfx12_split_barrier_signal();
 
         load_b_quad(b_base, 0u, b_cur);
 
-        compute_4m(1u, 4u, b_nxt); // 64 WMMAs hiding next slice's `b_cur` AND split barrier!
+        compute_2m_regs(6u, a6_h1, a7_h1, b_nxt); // 32 WMMAs hiding next slice's `b_cur` AND split barrier!
         __builtin_amdgcn_sched_barrier(0); // force `b_nxt` (16 VGPRs) to die BEFORE fold & Half 0!
 
         // Slice XOR fold (4-way `v_xor3_b32`, 0 shuffles!) overlapped with split barrier!
@@ -2749,19 +2769,17 @@ void prl_gemm_rdna4_wmma_w64_strided_8x16(
         if (check_cancel && ((s & 7u) == 7u)) {
             // Static LDS is already exact 65,536 B (64 KiB hardware max): reuse 1 dead word
             // of `a_stage[1]` to broadcast the cancel flag uniformly across all 8 waves.
-            // 1) Wait until every wave has finished reading `a_stage[1]` in `compute_4m(1, 4, b_nxt)`.
-            prl_gfx12_split_barrier_signal();
-            prl_gfx12_split_barrier_wait();
+            // Half 1's split barrier above already drained every wave's reads of `a_stage[1]`.
             if (tid == 0u) {
                 uint32_t cur_epoch = __atomic_load_n(cancel_epoch_ptr, __ATOMIC_RELAXED);
                 s_mem.a_stage[1][0][0].x = (cur_epoch != expected_epoch) ? 1u : 0u;
             }
-            // 2) Publish the cancel flag to all 8 waves.
+            // 1) Publish the cancel flag to all 8 waves.
             prl_gfx12_split_barrier_signal();
             prl_gfx12_split_barrier_wait();
             uint32_t c_flag = __builtin_amdgcn_readfirstlane(s_mem.a_stage[1][0][0].x);
             asm volatile("" : "+s"(c_flag));
-            // 3) Drain all reads of `a_stage[1][0][0].x` before any wave overwrites `a_stage[1]`.
+            // 2) Drain all reads of `a_stage[1][0][0].x` before any wave overwrites `a_stage[1]`.
             prl_gfx12_split_barrier_signal();
             prl_gfx12_split_barrier_wait();
             if (c_flag != 0u) {
@@ -2782,11 +2800,15 @@ void prl_gemm_rdna4_wmma_w64_strided_8x16(
         compute_4m(0u, 0u, b_cur);
         store_a_lds(1u, 1u, ga1_f);
         store_a_lds(1u, 0u, ga0_f);
+        compute_2m(0u, 4u, b_cur);
+        uint4 a6_f = s_mem.a_stage[0u][wm][(6u << 6) + b_idx_u4];
+        uint4 a7_f = s_mem.a_stage[0u][wm][(7u << 6) + b_idx_u4];
+        __builtin_amdgcn_sched_barrier(0);
         prl_gfx12_split_barrier_signal();
 
         uint4 b_nxt[4];
         load_b_quad(b_base, 4096u, b_nxt);
-        compute_4m(0u, 4u, b_cur);
+        compute_2m_regs(6u, a6_f, a7_f, b_cur);
         __builtin_amdgcn_sched_barrier(0);
         prl_gfx12_split_barrier_wait();
 

@@ -411,9 +411,18 @@ impl Drop for HipPingPongGraphs {
 }
 
 /// Chunk-indexed 2-slot ping-pong HIP Graph pool implementing [`PingPongGraphs`].
+///
+/// Stores only `[Option<HipGraphExec>; 2]` per chunk without allocating unused per-chunk
+/// host-pinned `cancel_epoch` buffers.
 pub struct HipChunkedPingPongGraphs {
-    chunks: Vec<HipPingPongGraphs>,
+    api: Arc<HipApi>,
+    device_ordinal: c_int,
+    slots: Vec<[Option<HipGraphExec>; 2]>,
 }
+
+// SAFETY: `HipChunkedPingPongGraphs` is exclusively owned by a single GPU worker thread (`Send`),
+// and every instantiated `hipGraphExec_t` is destroyed once in `invalidate_all` / `Drop`.
+unsafe impl Send for HipChunkedPingPongGraphs {}
 
 impl HipChunkedPingPongGraphs {
     pub fn new(
@@ -422,25 +431,42 @@ impl HipChunkedPingPongGraphs {
         num_chunks: usize,
     ) -> Result<Self, HalError> {
         let count = num_chunks.max(1);
-        let mut chunks = Vec::with_capacity(count);
-        for _ in 0..count {
-            chunks.push(HipPingPongGraphs::new(Arc::clone(&api), device_ordinal)?);
+        Ok(Self {
+            api,
+            device_ordinal,
+            slots: vec![[None, None]; count],
+        })
+    }
+
+    fn destroy_slot(&mut self, chunk: usize, idx: usize) {
+        if let Some(pair) = self.slots.get_mut(chunk) {
+            if let Some(exec) = pair[idx].take() {
+                if let Some(destroy_exec) = self.api.hip_graph_exec_destroy {
+                    // SAFETY: `exec` is a valid `hipGraphExec_t` owned exclusively by `self`.
+                    unsafe {
+                        let _ = destroy_exec(exec);
+                    }
+                }
+            }
         }
-        Ok(Self { chunks })
+    }
+}
+
+impl Drop for HipChunkedPingPongGraphs {
+    fn drop(&mut self) {
+        self.invalidate_all();
     }
 }
 
 impl PingPongGraphs for HipChunkedPingPongGraphs {
     fn supports_graphs(&self) -> bool {
-        self.chunks
-            .first()
-            .is_some_and(HipPingPongGraphs::supports_graphs)
+        self.api.supports_graphs()
     }
 
     fn is_slot_captured(&self, chunk: usize, slot: usize) -> bool {
-        self.chunks
+        self.slots
             .get(chunk)
-            .is_some_and(|g| g.slot_ready(slot))
+            .is_some_and(|pair| pair[slot & 1].is_some())
     }
 
     fn capture_and_upload_slot(
@@ -450,13 +476,17 @@ impl PingPongGraphs for HipChunkedPingPongGraphs {
         stream: StreamHandle,
         record_ops: &mut dyn FnMut() -> Result<(), HalError>,
     ) -> Result<(), HalError> {
-        let len = self.chunks.len();
-        let g = self.chunks.get_mut(chunk).ok_or_else(|| {
-            HalError::InvalidArg(format!(
+        let len = self.slots.len();
+        if chunk >= len {
+            return Err(HalError::InvalidArg(format!(
                 "HIP ping-pong chunk {chunk} out of bounds ({len})"
-            ))
-        })?;
-        g.capture_slot(slot, stream, record_ops)
+            )));
+        }
+        let idx = slot & 1;
+        let exec = capture_and_upload_graph(&self.api, self.device_ordinal, stream, record_ops)?;
+        self.destroy_slot(chunk, idx);
+        self.slots[chunk][idx] = Some(exec);
+        Ok(())
     }
 
     fn launch_slot(
@@ -465,18 +495,35 @@ impl PingPongGraphs for HipChunkedPingPongGraphs {
         slot: usize,
         stream: StreamHandle,
     ) -> Result<(), HalError> {
-        let g = self.chunks.get(chunk).ok_or_else(|| {
+        let pair = self.slots.get(chunk).ok_or_else(|| {
             HalError::InvalidArg(format!(
                 "HIP ping-pong chunk {chunk} out of bounds ({})",
-                self.chunks.len()
+                self.slots.len()
             ))
         })?;
-        g.launch_slot(slot, stream)
+        let idx = slot & 1;
+        let exec = pair[idx].ok_or_else(|| {
+            HalError::InvalidArg(format!("HIP ping-pong graph slot ({chunk}, {idx}) not captured"))
+        })?;
+        let launch = self.api.hip_graph_launch.ok_or_else(|| {
+            HalError::UnsupportedArch("loaded HIP runtime lacks hipGraphLaunch".into())
+        })?;
+        // SAFETY: Select owning HIP device before graph launch.
+        hip_check(
+            unsafe { (self.api.hip_set_device)(self.device_ordinal) },
+            "hipSetDevice",
+        )?;
+        // SAFETY: `exec` is a live `hipGraphExec_t` owned by `self` and `stream` is valid.
+        hip_check(
+            unsafe { launch(exec, stream.0 as usize as HipStream) },
+            "hipGraphLaunch",
+        )
     }
 
     fn invalidate_all(&mut self) {
-        for g in &mut self.chunks {
-            g.invalidate_all();
+        for chunk in 0..self.slots.len() {
+            self.destroy_slot(chunk, 0);
+            self.destroy_slot(chunk, 1);
         }
     }
 }

@@ -13,7 +13,9 @@ use crate::hip::sys::*;
 /// Resolved dynamic HIP API table owning the underlying `dlopen` `Library` handle.
 pub struct HipApi {
     // Kept alive for the entire lifetime of every resolved function pointer below.
-    _lib: Arc<Library>,
+    // `None` only in unit tests backed by static stub function pointers.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) _lib: Option<Arc<Library>>,
     pub library_path: String,
 
     pub hip_init: FnHipInit,
@@ -213,7 +215,7 @@ impl HipApi {
             ),
             hip_stream_end_capture: load_opt_sym!("hipStreamEndCapture", FnHipStreamEndCapture),
 
-            _lib: lib,
+            _lib: Some(lib),
             library_path,
         };
 

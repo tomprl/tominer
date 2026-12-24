@@ -172,23 +172,18 @@ fn build_cuda_test_bundle() -> VerifiedBundle {
 
 #[test]
 fn cuda_backend_load_returns_driver_missing_cleanly_without_libcuda() {
+    let before_loading = std::env::var_os("CUDA_MODULE_LOADING");
+    let before_order = std::env::var_os("CUDA_DEVICE_ORDER");
     match CudaBackend::load() {
         Err(HalError::DriverMissing(msg)) => {
             assert!(
                 msg.contains("CUDA"),
                 "expected clear CUDA driver-missing diagnostic, got: {msg}"
             );
-            // Mandatory pre-dlopen env pinning must have been applied unless TOMINER_KEEP_CUDA_ENV=1.
-            if std::env::var_os("TOMINER_KEEP_CUDA_ENV").is_none() {
-                assert_eq!(
-                    std::env::var("CUDA_MODULE_LOADING").as_deref(),
-                    Ok("LAZY")
-                );
-                assert_eq!(
-                    std::env::var("CUDA_DEVICE_ORDER").as_deref(),
-                    Ok("PCI_BUS_ID")
-                );
-            }
+            // `CudaBackend::load()` must stay strictly read-only on process environment
+            // variables; pre-thread pinning is performed explicitly via `pin_cuda_driver_env()`.
+            assert_eq!(std::env::var_os("CUDA_MODULE_LOADING"), before_loading);
+            assert_eq!(std::env::var_os("CUDA_DEVICE_ORDER"), before_order);
         }
         Ok(backend) => {
             // If executed on an NVIDIA machine, verify basic trait contract works without crashing.

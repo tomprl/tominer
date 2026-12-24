@@ -268,9 +268,10 @@ impl CudaExecutionGraph {
             return Err(e);
         }
 
-        let mut body: CUgraph = ptr::null_mut();
         let mut cond_node: CUgraphNode = ptr::null_mut();
         // Zero-initialize all 256 bytes first so reserved union tail bytes are guaranteed zero.
+        // Per CUDA 12.4 `CUDA_CONDITIONAL_NODE_PARAMS` (`cuda.h`), `cuGraphAddNode_v2` writes a
+        // pointer to a CUDA-owned `CUgraph[size]` array into `cond_params.data.conditional.ph_graph_out`.
         let mut cond_params = CUgraphNodeParams {
             node_type: CU_GRAPH_NODE_TYPE_CONDITIONAL,
             ..Default::default()
@@ -279,7 +280,7 @@ impl CudaExecutionGraph {
             handle: cond_handle,
             cond_type: CU_GRAPH_COND_TYPE_WHILE,
             size: 1,
-            ph_graph_out: &mut body,
+            ph_graph_out: ptr::null_mut(),
             ctx: self.ctx.raw(),
         };
 
@@ -303,6 +304,26 @@ impl CudaExecutionGraph {
                 let _ = graph_destroy(root);
             }
             return Err(e);
+        }
+
+        // SAFETY: `cuGraphAddNode_v2` succeeded with `CU_GRAPH_NODE_TYPE_CONDITIONAL` and `size = 1`,
+        // populating `ph_graph_out` with a CUDA-owned pointer to the created child body `CUgraph`.
+        let ph_graph_out = unsafe { cond_params.data.conditional.ph_graph_out };
+        let body: CUgraph = if ph_graph_out.is_null() {
+            ptr::null_mut()
+        } else {
+            // SAFETY: `ph_graph_out` is a non-null pointer to a `CUgraph` array of length `size >= 1`,
+            // valid for the lifetime of `cond_node` (`root`).
+            unsafe { *ph_graph_out }
+        };
+        if body.is_null() {
+            // SAFETY: Destroy `root` on invalid driver output to avoid leaking CUDA graph handles.
+            unsafe {
+                let _ = graph_destroy(root);
+            }
+            return Err(HalError::Internal(
+                "cuGraphAddNode_v2(CONDITIONAL_WHILE) returned null phGraph_out body graph".into(),
+            ));
         }
 
         // Populate conditional `body` graph: 1. gemm_tile_node -> 2. cond_control_node
@@ -932,6 +953,10 @@ impl PingPongGraphs for CudaPingPongGraphPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{c_char, c_int, c_uint};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Mutex;
+    use crate::cuda::sys::*;
 
     #[test]
     fn control_block_layout_is_64_byte_aligned() {
@@ -940,5 +965,293 @@ mod tests {
             std::mem::size_of::<CudaControlBlock>(),
             64 + CUDA_HIT_RING_CAPACITY * std::mem::size_of::<HitRecord>()
         );
+    }
+
+    static CUDA_GRAPH_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static mut CUDA_OWNED_BODY_GRAPH: CUgraph = 0xBEEF_0000usize as CUgraph;
+    static RETURN_NULL_BODY: AtomicBool = AtomicBool::new(false);
+    static KERNEL_NODE_GRAPHS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static DESTROYED_GRAPHS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn stub_cu_init(_: c_uint) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_cu_ver(v: *mut c_int) -> CUresult {
+        *v = 12_040;
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_dev_count(_: *mut c_int) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dev_get(_: *mut CUdevice, _: c_int) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dev_name(_: *mut c_char, _: c_int, _: CUdevice) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dev_uuid(_: *mut CUuuid, _: CUdevice) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dev_pci(_: *mut c_char, _: c_int, _: CUdevice) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dev_mem(_: *mut usize, _: CUdevice) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dev_attr(_: *mut c_int, _: CUdevice_attribute, _: CUdevice) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_ctx_retain(ctx: *mut CUcontext, _: CUdevice) -> CUresult {
+        *ctx = 0xCAFE_0000usize as CUcontext;
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_ctx_release(_: CUdevice) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_ctx_set(_: CUcontext) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_ctx_limit(_: CUlimit, _: usize) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_ctx_sync() -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_mem_alloc(_: *mut CUdeviceptr, _: usize) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_mem_free(_: CUdeviceptr) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_mem_info(_: *mut usize, _: *mut usize) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_memset_d32(_: CUdeviceptr, _: c_uint, _: usize) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_memset_d32_async(_: CUdeviceptr, _: c_uint, _: usize, _: CUstream) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_htod(_: CUdeviceptr, _: *const c_void, _: usize) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dtoh(_: *mut c_void, _: CUdeviceptr, _: usize) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_htod_async(_: CUdeviceptr, _: *const c_void, _: usize, _: CUstream) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_dtoh_async(_: *mut c_void, _: CUdeviceptr, _: usize, _: CUstream) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_host_alloc(pp: *mut *mut c_void, bytes: usize, _: c_uint) -> CUresult {
+        let layout = std::alloc::Layout::from_size_align(bytes.max(64), 64).unwrap();
+        *pp = std::alloc::alloc_zeroed(layout).cast();
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_host_free(p: *mut c_void) -> CUresult {
+        if !p.is_null() {
+            let layout = std::alloc::Layout::from_size_align(
+                std::mem::size_of::<CudaControlBlock>().max(64),
+                64,
+            )
+            .unwrap();
+            std::alloc::dealloc(p.cast(), layout);
+        }
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_host_dev_ptr(d: *mut CUdeviceptr, p: *mut c_void, _: c_uint) -> CUresult {
+        *d = p as usize as u64;
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_mod_load(
+        _: *mut CUmodule,
+        _: *const c_void,
+        _: c_uint,
+        _: *mut CUjit_option,
+        _: *mut *mut c_void,
+    ) -> CUresult {
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_mod_unload(_: CUmodule) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_mod_get_fn(_: *mut CUfunction, _: CUmodule, _: *const c_char) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_launch(
+        _: CUfunction,
+        _: c_uint,
+        _: c_uint,
+        _: c_uint,
+        _: c_uint,
+        _: c_uint,
+        _: c_uint,
+        _: c_uint,
+        _: CUstream,
+        _: *mut *mut c_void,
+        _: *mut *mut c_void,
+    ) -> CUresult {
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_prio_range(_: *mut c_int, _: *mut c_int) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_stream_create(_: *mut CUstream, _: c_uint, _: c_int) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_stream_destroy(_: CUstream) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_stream_sync(_: CUstream) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_stream_wait(_: CUstream, _: CUevent, _: c_uint) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_event_create(_: *mut CUevent, _: c_uint) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_event_destroy(_: CUevent) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_event_record(_: CUevent, _: CUstream) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_event_query(_: CUevent) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_event_sync(_: CUevent) -> CUresult { CUDA_SUCCESS }
+
+    unsafe extern "C" fn stub_graph_create(g: *mut CUgraph, _: c_uint) -> CUresult {
+        *g = 0xAA00_0000usize as CUgraph;
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_cond_handle_create(
+        h: *mut CUgraphConditionalHandle,
+        _: CUgraph,
+        _: CUcontext,
+        _: c_uint,
+        _: c_uint,
+    ) -> CUresult {
+        *h = 0x1234_5678;
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_graph_add_node_v2(
+        out_node: *mut CUgraphNode,
+        _: CUgraph,
+        _: *const CUgraphNode,
+        _: *const c_void,
+        _: usize,
+        node_params: *mut CUgraphNodeParams,
+    ) -> CUresult {
+        assert_eq!((*node_params).node_type, CU_GRAPH_NODE_TYPE_CONDITIONAL);
+        *out_node = 0xCC00_0000usize as CUgraphNode;
+        // Simulate real CUDA 12.4 ABI: overwrite `ph_graph_out` with a pointer to CUDA-owned storage
+        // rather than writing through whatever pointer the caller originally placed there.
+        if RETURN_NULL_BODY.load(Ordering::SeqCst) {
+            (*node_params).data.conditional.ph_graph_out = ptr::null_mut();
+        } else {
+            (*node_params).data.conditional.ph_graph_out = &raw mut CUDA_OWNED_BODY_GRAPH;
+        }
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_graph_add_kernel_node_v2(
+        out_node: *mut CUgraphNode,
+        hgraph: CUgraph,
+        _: *const CUgraphNode,
+        _: usize,
+        _: *const CudaKernelNodeParamsV2,
+    ) -> CUresult {
+        KERNEL_NODE_GRAPHS.lock().unwrap().push(hgraph as usize);
+        *out_node = 0xDD00_0000usize as CUgraphNode;
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_graph_instantiate(
+        exec: *mut CUgraphExec,
+        _: CUgraph,
+        _: u64,
+    ) -> CUresult {
+        *exec = 0xEE00_0000usize as CUgraphExec;
+        CUDA_SUCCESS
+    }
+    unsafe extern "C" fn stub_graph_launch(_: CUgraphExec, _: CUstream) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_graph_exec_destroy(_: CUgraphExec) -> CUresult { CUDA_SUCCESS }
+    unsafe extern "C" fn stub_graph_destroy(_: CUgraph) -> CUresult {
+        DESTROYED_GRAPHS.fetch_add(1, Ordering::SeqCst);
+        CUDA_SUCCESS
+    }
+
+    fn make_stub_cuda_api() -> Arc<CudaApi> {
+        Arc::new(CudaApi {
+            _lib: None,
+            library_path: "<stub-cuda>".into(),
+            driver_version: 12_040,
+            cu_init: stub_cu_init,
+            cu_driver_get_version: stub_cu_ver,
+            cu_get_proc_address: None,
+            cu_get_proc_address_v2: None,
+            cu_device_get_count: stub_dev_count,
+            cu_device_get: stub_dev_get,
+            cu_device_get_name: stub_dev_name,
+            cu_device_get_uuid: stub_dev_uuid,
+            cu_device_get_pci_bus_id: stub_dev_pci,
+            cu_device_total_mem: stub_dev_mem,
+            cu_device_get_attribute: stub_dev_attr,
+            cu_device_primary_ctx_retain: stub_ctx_retain,
+            cu_device_primary_ctx_release: stub_ctx_release,
+            cu_ctx_set_current: stub_ctx_set,
+            cu_ctx_set_limit: stub_ctx_limit,
+            cu_ctx_reset_persisting_l2_cache: None,
+            cu_ctx_synchronize: stub_ctx_sync,
+            cu_mem_alloc: stub_mem_alloc,
+            cu_mem_free: stub_mem_free,
+            cu_mem_get_info: stub_mem_info,
+            cu_memset_d32: stub_memset_d32,
+            cu_memset_d32_async: stub_memset_d32_async,
+            cu_memset_d8_async: None,
+            cu_memcpy_htod: stub_htod,
+            cu_memcpy_dtoh: stub_dtoh,
+            cu_memcpy_htod_async: stub_htod_async,
+            cu_memcpy_dtoh_async: stub_dtoh_async,
+            cu_mem_host_alloc: stub_host_alloc,
+            cu_mem_free_host: stub_host_free,
+            cu_mem_host_register: None,
+            cu_mem_host_get_device_pointer: stub_host_dev_ptr,
+            cu_mem_host_unregister: None,
+            cu_module_load_data_ex: stub_mod_load,
+            cu_module_unload: stub_mod_unload,
+            cu_module_get_function: stub_mod_get_fn,
+            cu_func_get_attribute: None,
+            cu_func_set_attribute: None,
+            cu_tensor_map_encode_tiled: None,
+            cu_launch_kernel: stub_launch,
+            cu_ctx_get_stream_priority_range: stub_prio_range,
+            cu_stream_create_with_priority: stub_stream_create,
+            cu_stream_destroy: stub_stream_destroy,
+            cu_stream_synchronize: stub_stream_sync,
+            cu_stream_set_attribute: None,
+            cu_stream_wait_event: stub_stream_wait,
+            cu_event_create: stub_event_create,
+            cu_event_destroy: stub_event_destroy,
+            cu_event_record: stub_event_record,
+            cu_event_query: stub_event_query,
+            cu_event_synchronize: stub_event_sync,
+            cu_graph_create: Some(stub_graph_create),
+            cu_graph_add_node_v2: Some(stub_graph_add_node_v2),
+            cu_graph_add_kernel_node_v2: Some(stub_graph_add_kernel_node_v2),
+            cu_graph_add_kernel_node: None,
+            cu_graph_conditional_handle_create: Some(stub_cond_handle_create),
+            cu_stream_begin_capture: None,
+            cu_stream_begin_capture_to_graph: None,
+            cu_stream_end_capture: None,
+            cu_graph_instantiate_with_flags: Some(stub_graph_instantiate),
+            cu_graph_upload: None,
+            cu_graph_launch: Some(stub_graph_launch),
+            cu_graph_exec_destroy: Some(stub_graph_exec_destroy),
+            cu_graph_destroy: Some(stub_graph_destroy),
+        })
+    }
+
+    #[test]
+    fn build_conditional_while_graph_reads_back_ph_graph_out_and_rejects_null() {
+        let _guard = CUDA_GRAPH_TEST_LOCK.lock().unwrap();
+        KERNEL_NODE_GRAPHS.lock().unwrap().clear();
+        DESTROYED_GRAPHS.store(0, Ordering::SeqCst);
+        RETURN_NULL_BODY.store(false, Ordering::SeqCst);
+
+        let api = make_stub_cuda_api();
+        let ctx = PrimaryCtxGuard::retain(Arc::clone(&api), 0).unwrap();
+        let spec = GraphBuildSpec {
+            geometry: crate::device::PearlGeometry::default(),
+            tile_config: crate::device::TileDispatchConfig {
+                slice_rows: 1024,
+                batch_slices: 1,
+                block_threads: 256,
+                shared_mem_bytes: 0,
+                a_band_bytes: 64 * 1024 * 1024,
+            },
+            enable_conditional_cancel: true,
+            enable_shadow_stream: false,
+        };
+        let mut graph = CudaExecutionGraph::new(Arc::clone(&api), Arc::clone(&ctx), spec).unwrap();
+        assert_eq!(graph.mode(), CudaGraphMode::ConditionalWhile12_4);
+
+        let dims = LaunchDims::linear(1, 256);
+        let built = unsafe {
+            graph.build_conditional_while_graph(
+                0x1111usize as CUfunction,
+                dims,
+                0,
+                &mut [],
+                0x2222usize as CUfunction,
+                &mut [],
+            )
+        }
+        .expect("build_conditional_while_graph should succeed with CUDA-owned phGraph_out");
+        assert!(built);
+        assert_eq!(
+            *KERNEL_NODE_GRAPHS.lock().unwrap(),
+            vec![0xBEEF_0000, 0xBEEF_0000],
+            "both gemm and cond_control nodes must attach to *phGraph_out body graph"
+        );
+
+        // Now verify null `ph_graph_out` is rejected cleanly and destroys `root` without adding nodes.
+        KERNEL_NODE_GRAPHS.lock().unwrap().clear();
+        DESTROYED_GRAPHS.store(0, Ordering::SeqCst);
+        RETURN_NULL_BODY.store(true, Ordering::SeqCst);
+
+        let err = unsafe {
+            graph.build_conditional_while_graph(
+                0x1111usize as CUfunction,
+                dims,
+                0,
+                &mut [],
+                0x2222usize as CUfunction,
+                &mut [],
+            )
+        }
+        .expect_err("null phGraph_out must return Err");
+        assert!(matches!(err, HalError::Internal(_)));
+        assert!(KERNEL_NODE_GRAPHS.lock().unwrap().is_empty());
+        assert_eq!(DESTROYED_GRAPHS.load(Ordering::SeqCst), 1);
+
+        RETURN_NULL_BODY.store(false, Ordering::SeqCst);
     }
 }

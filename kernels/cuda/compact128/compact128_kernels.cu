@@ -1031,6 +1031,9 @@ void prl_compact_gemm_jackpot(
     uint32_t init_tid = read_tid_pinned();
     const uint32_t raw_smem  = smem_ptr_to_u32(dyn_smem);
     const uint32_t init_smem = (raw_smem + 0xFFFu) & ~0xFFFu;
+    if ((init_smem - raw_smem) > 0x0C00u) {
+        return;
+    }
     const uint32_t init_meta = ((init_smem - raw_smem) >= 128u) ? raw_smem : (init_smem + SMEM_META_OFF);
     const uint32_t nb_stride      = batch_size * m_blk_count;
     const uint32_t total_work     = n_blk_count * nb_stride;

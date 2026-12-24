@@ -28,7 +28,7 @@ pub trait EventBackendOps: Send {
 }
 
 /// Measures OS timer wakeup overshoot over 16 short `200 us` sleeps and returns
-/// `clamp(p99_overshoot * 1.5, 150 us, 1500 us)`.
+/// `clamp(p99_overshoot * 1.5, 150 us, 20_000 us)`.
 pub fn calibrate_os_wakeup_margin() -> Duration {
     let target = Duration::from_micros(CALIBRATION_TARGET_US);
     let mut overshoots_us = [0u64; CALIBRATION_SAMPLES];
@@ -153,28 +153,42 @@ fn sleep_high_res(dur: Duration) {
         // SAFETY: `ts` is a valid mutable stack `timespec`; `CLOCK_MONOTONIC` is always valid.
         let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         if rc == 0 {
-            let add_ns = i64::from(dur.subsec_nanos());
+            let add_ns = dur.subsec_nanos() as libc::c_long;
             let mut total_ns = ts.tv_nsec + add_ns;
-            let mut total_sec = ts.tv_sec + (dur.as_secs() as i64);
-            if total_ns >= 1_000_000_000 {
-                total_sec += 1;
+            let carry_sec: libc::time_t = if total_ns >= 1_000_000_000 {
                 total_ns -= 1_000_000_000;
+                1
+            } else {
+                0
+            };
+            if let Some(total_sec) = libc::time_t::try_from(dur.as_secs())
+                .ok()
+                .and_then(|secs| ts.tv_sec.checked_add(secs))
+                .and_then(|secs| secs.checked_add(carry_sec))
+            {
+                let target_ts = libc::timespec {
+                    tv_sec: total_sec,
+                    tv_nsec: total_ns,
+                };
+                loop {
+                    // SAFETY: `target_ts` is a valid initialized `timespec` and `null_mut()` is
+                    // permitted for `TIMER_ABSTIME` per POSIX `clock_nanosleep`.
+                    let sleep_rc = unsafe {
+                        libc::clock_nanosleep(
+                            libc::CLOCK_MONOTONIC,
+                            libc::TIMER_ABSTIME,
+                            &target_ts,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if sleep_rc == 0 {
+                        return;
+                    }
+                    if sleep_rc != libc::EINTR {
+                        break;
+                    }
+                }
             }
-            let target_ts = libc::timespec {
-                tv_sec: total_sec as libc::time_t,
-                tv_nsec: total_ns as libc::c_long,
-            };
-            // SAFETY: `target_ts` is a valid initialized `timespec` and `null_mut()` is permitted
-            // for `TIMER_ABSTIME` per POSIX `clock_nanosleep`.
-            let _ = unsafe {
-                libc::clock_nanosleep(
-                    libc::CLOCK_MONOTONIC,
-                    libc::TIMER_ABSTIME,
-                    &target_ts,
-                    std::ptr::null_mut(),
-                )
-            };
-            return;
         }
     }
     #[cfg(windows)]
@@ -666,5 +680,16 @@ mod tests {
         let stats = sync.wait_calibrated(&epoch, 1).unwrap();
         assert!(stats.cancelled);
         assert_eq!(sync.slice_duration_ewma(), Duration::ZERO);
+    }
+
+    #[test]
+    fn sleep_high_res_completes_requested_duration() {
+        let target = Duration::from_millis(2);
+        let start = Instant::now();
+        sleep_high_res(target);
+        assert!(
+            start.elapsed() >= Duration::from_millis(1),
+            "sleep_high_res returned prematurely"
+        );
     }
 }

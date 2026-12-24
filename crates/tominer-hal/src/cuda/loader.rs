@@ -1,42 +1,67 @@
 //! Zero-link dynamic loader for `libcuda.so.1` / `nvcuda.dll` (Doc 03 §2.2).
 //!
-//! Enforces `CUDA_MODULE_LOADING=LAZY` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` prior to `dlopen`
-//! unless `TOMINER_KEEP_CUDA_ENV=1` is set, and resolves CUDA 12.4+ graph-conditional symbols
-//! optionally so CUDA 12.0–12.3 drivers operate cleanly without hard-failing.
+//! Provides a pre-thread startup helper [`pin_cuda_driver_env`] for pinning
+//! `CUDA_MODULE_LOADING=LAZY` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` before worker threads spawn,
+//! keeps [`CudaApi::load`] strictly read-only with respect to process environment variables,
+//! and resolves CUDA 12.4+ graph-conditional symbols optionally so CUDA 12.0–12.3 drivers
+//! operate cleanly without hard-failing.
 
 use std::ffi::{c_int, c_void, CString, OsStr};
 use std::ptr;
 use std::sync::Arc;
 
 use libloading::Library;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::cuda::sys::*;
 use crate::error::HalError;
 
-/// Pins mandatory CUDA Driver API environment variables before `dlopen` (Doc 03 §2.2).
+/// Pins mandatory CUDA Driver API environment variables during single-threaded process startup,
+/// strictly **before** spawning any worker threads or async runtimes and before `dlopen`
+/// (Doc 03 §2.2).
 ///
 /// Sets `CUDA_MODULE_LOADING=LAZY` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` unless
 /// `TOMINER_KEEP_CUDA_ENV=1` is explicitly present in the environment.
+///
+/// Callers must invoke this only while the process is single-threaded (e.g., at the start of
+/// `main()`). Calling `std::env::set_var` once other threads exist is undefined behavior on
+/// POSIX platforms; [`CudaApi::load`] and [`crate::cuda::CudaBackend::load`] never mutate
+/// environment variables.
 pub fn pin_cuda_driver_env() {
     if std::env::var_os("TOMINER_KEEP_CUDA_ENV").as_deref() == Some(OsStr::new("1")) {
         debug!("TOMINER_KEEP_CUDA_ENV=1 set; preserving caller CUDA environment");
         return;
     }
 
-    // SAFETY: Called during single-threaded driver initialization prior to `dlopen("libcuda.so.1")`.
-    // Setting these variables before the NVIDIA user-mode driver loads is required by Doc 03 §2.2
-    // to guarantee lazy module loading and ascending PCI-BDF device ordering.
+    // SAFETY: Caller contract restricts this helper to single-threaded startup prior to spawning
+    // threads or loading `libcuda.so.1` / `nvcuda.dll`, as required by Doc 03 §2.2 to guarantee
+    // lazy module loading and ascending PCI-BDF device ordering.
     unsafe {
         std::env::set_var("CUDA_MODULE_LOADING", "LAZY");
         std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     }
 }
 
+/// Checks CUDA driver environment variables in a strictly read-only manner and returns whether
+/// both `CUDA_MODULE_LOADING=LAZY` and `CUDA_DEVICE_ORDER=PCI_BUS_ID` are already pinned (or
+/// explicitly opted out via `TOMINER_KEEP_CUDA_ENV=1`).
+fn check_cuda_driver_env_readonly() -> bool {
+    if std::env::var_os("TOMINER_KEEP_CUDA_ENV").as_deref() == Some(OsStr::new("1")) {
+        debug!("TOMINER_KEEP_CUDA_ENV=1 set; preserving caller CUDA environment");
+        return true;
+    }
+    let lazy_ok = std::env::var_os("CUDA_MODULE_LOADING").as_deref() == Some(OsStr::new("LAZY"));
+    let order_ok =
+        std::env::var_os("CUDA_DEVICE_ORDER").as_deref() == Some(OsStr::new("PCI_BUS_ID"));
+    lazy_ok && order_ok
+}
+
 /// Resolved dynamic NVIDIA CUDA Driver API table owning the underlying `dlopen` `Library`.
 pub struct CudaApi {
     // Kept alive for the entire lifetime of every resolved function pointer below.
-    _lib: Arc<Library>,
+    // `None` only in unit tests backed by static stub function pointers.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) _lib: Option<Arc<Library>>,
     pub library_path: String,
     /// Raw driver version returned by `cuDriverGetVersion` (e.g., `12040` for CUDA 12.4).
     pub driver_version: c_int,
@@ -126,9 +151,15 @@ unsafe impl Send for CudaApi {}
 unsafe impl Sync for CudaApi {}
 
 impl CudaApi {
-    /// Pins CUDA driver environment variables and dynamically loads `libcuda.so.1` / `nvcuda.dll`.
+    /// Dynamically loads `libcuda.so.1` / `nvcuda.dll` without mutating process environment
+    /// variables. Call [`pin_cuda_driver_env`] during single-threaded startup before calling this.
     pub fn load() -> Result<Arc<Self>, HalError> {
-        pin_cuda_driver_env();
+        let env_pinned = check_cuda_driver_env_readonly();
+        if !env_pinned {
+            debug!(
+                "CUDA_MODULE_LOADING=LAZY / CUDA_DEVICE_ORDER=PCI_BUS_ID not pinned prior to CudaApi::load; skipping post-thread set_var"
+            );
+        }
 
         #[cfg(target_os = "linux")]
         let candidates = ["libcuda.so.1", "libcuda.so"];
@@ -144,6 +175,12 @@ impl CudaApi {
             // Every symbol is resolved individually with its exact C ABI signature before use.
             match unsafe { crate::load_system_library(path) } {
                 Ok(lib) => {
+                    if !env_pinned {
+                        warn!(
+                            library = path,
+                            "Loaded NVIDIA CUDA Driver API without CUDA_MODULE_LOADING=LAZY and CUDA_DEVICE_ORDER=PCI_BUS_ID pinned; call pin_cuda_driver_env() during single-threaded startup"
+                        );
+                    }
                     debug!(library = path, "Loaded NVIDIA CUDA Driver API library");
                     return Self::from_library(Arc::new(lib), path.to_string());
                 }
@@ -416,11 +453,12 @@ impl CudaApi {
                 "cuGraphConditionalHandleCreate",
                 FnCuGraphConditionalHandleCreate
             ),
+            // Strictly bind 2-arg `cuStreamBeginCapture_v2`; never alias 1-arg legacy
+            // `cuStreamBeginCapture(CUstream)` to a 2-arg function pointer.
             cu_stream_begin_capture: load_opt_sym!(
                 "cuStreamBeginCapture_v2",
                 FnCuStreamBeginCapture
-            )
-            .or_else(|| load_opt_sym!("cuStreamBeginCapture", FnCuStreamBeginCapture)),
+            ),
             cu_stream_begin_capture_to_graph: load_opt_sym!(
                 "cuStreamBeginCaptureToGraph",
                 FnCuStreamBeginCaptureToGraph
@@ -435,10 +473,25 @@ impl CudaApi {
             cu_graph_exec_destroy: load_opt_sym!("cuGraphExecDestroy", FnCuGraphExecDestroy),
             cu_graph_destroy: load_opt_sym!("cuGraphDestroy", FnCuGraphDestroy),
 
-            _lib: lib,
+            _lib: Some(lib),
             library_path,
         };
 
         Ok(Arc::new(api))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_api_load_is_read_only_on_environment() {
+        let before_loading = std::env::var_os("CUDA_MODULE_LOADING");
+        let before_order = std::env::var_os("CUDA_DEVICE_ORDER");
+        let _ = check_cuda_driver_env_readonly();
+        let _ = CudaApi::load();
+        assert_eq!(std::env::var_os("CUDA_MODULE_LOADING"), before_loading);
+        assert_eq!(std::env::var_os("CUDA_DEVICE_ORDER"), before_order);
     }
 }

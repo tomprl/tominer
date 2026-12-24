@@ -226,9 +226,9 @@ pub struct CudaBackend {
 }
 
 impl CudaBackend {
-    /// Dynamically loads `libcuda.so.1` / `nvcuda.dll` (pinning `CUDA_MODULE_LOADING=LAZY` and
-    /// `CUDA_DEVICE_ORDER=PCI_BUS_ID` unless `TOMINER_KEEP_CUDA_ENV=1`), invokes `cuInit(0)`,
-    /// and queries the CUDA driver version.
+    /// Dynamically loads `libcuda.so.1` / `nvcuda.dll` (without mutating process environment
+    /// variables; call [`crate::cuda::loader::pin_cuda_driver_env`] during single-threaded startup
+    /// beforehand), invokes `cuInit(0)`, and queries the CUDA driver version.
     pub fn load() -> Result<Self, HalError> {
         let api = CudaApi::load()?;
 

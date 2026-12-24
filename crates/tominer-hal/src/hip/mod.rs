@@ -35,7 +35,7 @@ use crate::hip::sys::{
     HIP_PROP_R0600_TOTAL_GLOBAL_MEM_OFFSET, HIP_STREAM_NON_BLOCKING, HIP_SUCCESS,
 };
 use crate::quarantine::{QuarantineOps, VramQuarantineManager};
-use crate::router::{resolve_role_entry, select_gemm_route};
+use crate::router::{resolve_role_candidates, select_gemm_route};
 use crate::sync::{AdaptiveEventSync, EventBackendOps};
 use crate::traits::{
     CompiledLane, ComputeBackend, EventSync, ExecutionGraph, GpuDevice, PingPongGraphs,
@@ -618,11 +618,60 @@ impl HipDevice {
     }
 
     fn load_module_tracked(&self, code_obj: &[u8]) -> Result<ModuleHandle, HalError> {
-        let m = self.load_module_bytes(code_obj)?;
-        if let Ok(mut g) = self.loaded_modules.lock() {
-            g.push(m);
+        // `load_module_bytes` already pushes the loaded `ModuleHandle` onto `self.loaded_modules`
+        // once; do not push a duplicate entry or `HipDevice::drop` will double-unload it.
+        self.load_module_bytes(code_obj)
+    }
+
+    /// Loads a supporting role module (`Jobprep`, `Challenge`, `VramCheck`) using the ordered
+    /// candidate cascade (exact-SKU HSACO first, falling back to `gfx10-3-generic` on RDNA2
+    /// when exact-SKU is missing or rejected by `hipModuleLoadData`).
+    fn load_role_module_with_fallback(
+        &self,
+        bundle: &VerifiedBundle,
+        role: BundleRole,
+    ) -> Result<Option<(String, ModuleHandle)>, HalError> {
+        let candidates = resolve_role_candidates(bundle, &self.identity, role);
+        if candidates.is_empty() {
+            return Ok(None);
         }
-        Ok(m)
+        let mut last_err: Option<HalError> = None;
+        for (idx, (entry, _, is_fallback)) in candidates.iter().enumerate() {
+            let payload = bundle.payload_for(entry)?;
+            match self.load_module_tracked(payload) {
+                Ok(module) => {
+                    if *is_fallback {
+                        info!(
+                            pci = %self.identity.pci_bdf,
+                            arch = %self.identity.arch_tag,
+                            role = ?role,
+                            artifact = %entry.artifact_id,
+                            "Loaded HIP supporting role module via generic ISA fallback"
+                        );
+                    }
+                    return Ok(Some((entry.artifact_id.clone(), module)));
+                }
+                Err(err) => {
+                    if let Some((next_entry, _, _)) = candidates.get(idx + 1) {
+                        warn!(
+                            pci = %self.identity.pci_bdf,
+                            arch = %self.identity.arch_tag,
+                            role = ?role,
+                            failed = %entry.artifact_id,
+                            fallback = %next_entry.artifact_id,
+                            error = %err,
+                            "HIP role module load failed; falling back to next candidate"
+                        );
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            HalError::Internal(format!(
+                "HIP {role:?} candidate list exhausted unexpectedly"
+            ))
+        }))
     }
 
     fn unload_tracked_module(&self, module: ModuleHandle) {
@@ -1304,23 +1353,13 @@ impl GpuDevice for HipDevice {
                 )));
             };
 
-        let jobprep_mod =
-            if let Some((e, _, _)) = resolve_role_entry(bundle, &self.identity, BundleRole::Jobprep)
-            {
-                let payload = bundle.payload_for(e)?;
-                self.load_module_tracked(payload)?
-            } else {
-                gemm_mod
-            };
+        let jobprep_mod = self
+            .load_role_module_with_fallback(bundle, BundleRole::Jobprep)?
+            .map_or(gemm_mod, |(_, m)| m);
 
-        let challenge_mod = if let Some((e, _, _)) =
-            resolve_role_entry(bundle, &self.identity, BundleRole::Challenge)
-        {
-            let payload = bundle.payload_for(e)?;
-            self.load_module_tracked(payload)?
-        } else {
-            gemm_mod
-        };
+        let challenge_mod = self
+            .load_role_module_with_fallback(bundle, BundleRole::Challenge)?
+            .map_or(gemm_mod, |(_, m)| m);
 
         if let Err(e) = self.attach_vram_check_bundle(bundle) {
             warn!(
@@ -1463,7 +1502,8 @@ impl GpuDevice for HipDevice {
                 return Ok(());
             }
         }
-        let Some((entry, _, _)) = resolve_role_entry(bundle, &self.identity, BundleRole::VramCheck)
+        let Some((_, vc_mod)) =
+            self.load_role_module_with_fallback(bundle, BundleRole::VramCheck)?
         else {
             warn!(
                 pci = %self.identity.pci_bdf,
@@ -1472,8 +1512,6 @@ impl GpuDevice for HipDevice {
             );
             return Ok(());
         };
-        let payload = bundle.payload_for(entry)?;
-        let vc_mod = self.load_module_tracked(payload)?;
         let (w, v) = match (
             self.get_function(vc_mod, "prl_vram_check_write"),
             self.get_function(vc_mod, "prl_vram_check_verify"),
@@ -4057,6 +4095,446 @@ mod tests {
         unsafe {
             dev.destroy_stream(lo).unwrap();
             dev.destroy_stream(hi).unwrap();
+        }
+    }
+
+    mod stub_hip_tests {
+        use super::*;
+        use std::ffi::c_uint;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::bundle::{
+            build_bundle, BundleBuildInput, BundleFormat, ELF_MACHINE_AMDGPU, HOST_OS_ABI_PORTABLE,
+        };
+        use crate::hip::sys::{
+            HipError, HipGraph, HipGraphExec, HipGraphNode, HIP_ERROR_NO_BINARY_FOR_GPU,
+        };
+
+        static STUB_TEST_LOCK: Mutex<()> = Mutex::new(());
+        static NEXT_MOD_ID: AtomicUsize = AtomicUsize::new(0x1000);
+        static UNLOADED_MODS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static HOST_MALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static GRAPH_EXEC_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static REJECT_EXACT_TAG: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn stub_init(_: c_uint) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_ver(v: *mut c_int) -> HipError {
+            if !v.is_null() { *v = 7000; }
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_dev_count(c: *mut c_int) -> HipError {
+            if !c.is_null() { *c = 1; }
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_set_dev(_: c_int) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_pci(_: *mut c_char, _: c_int, _: c_int) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_attr(_: *mut c_int, _: c_int, _: c_int) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_props(_: *mut c_void, _: c_int) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_sync() -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_malloc(_: *mut *mut c_void, _: usize) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_free(_: *mut c_void) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_mem_info(_: *mut usize, _: *mut usize) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_host_malloc(
+            _: *mut *mut c_void,
+            _: usize,
+            _: c_uint,
+        ) -> HipError {
+            HOST_MALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+            HIP_ERROR_NO_BINARY_FOR_GPU
+        }
+        unsafe extern "C" fn stub_host_free(_: *mut c_void) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_host_dev_ptr(
+            _: *mut *mut c_void,
+            _: *mut c_void,
+            _: c_uint,
+        ) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_memset_d32(
+            _: HipDeviceptr,
+            _: c_int,
+            _: usize,
+            _: HipStream,
+        ) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_htod(_: HipDeviceptr, _: *const c_void, _: usize) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_dtoh(_: *mut c_void, _: HipDeviceptr, _: usize) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_htod_async(
+            _: HipDeviceptr,
+            _: *const c_void,
+            _: usize,
+            _: HipStream,
+        ) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_dtoh_async(
+            _: *mut c_void,
+            _: HipDeviceptr,
+            _: usize,
+            _: HipStream,
+        ) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_mod_load(
+            out: *mut HipModule,
+            image: *const c_void,
+        ) -> HipError {
+            if REJECT_EXACT_TAG.load(Ordering::SeqCst) != 0 && !image.is_null() {
+                // Synthetic test ELFs tag exact-SKU payloads with 0xEE at offset 64.
+                let tag = *(image as *const u8).add(64);
+                if tag == 0xEE {
+                    return HIP_ERROR_NO_BINARY_FOR_GPU;
+                }
+            }
+            let id = NEXT_MOD_ID.fetch_add(0x10, Ordering::SeqCst);
+            *out = id as HipModule;
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_mod_unload(m: HipModule) -> HipError {
+            UNLOADED_MODS.lock().unwrap().push(m as usize);
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_mod_get_fn(
+            out: *mut HipFunction,
+            m: HipModule,
+            _: *const c_char,
+        ) -> HipError {
+            *out = ((m as usize) | 1) as HipFunction;
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_launch(
+            _: HipFunction,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: HipStream,
+            _: *mut *mut c_void,
+            _: *mut *mut c_void,
+        ) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_prio_range(l: *mut c_int, g: *mut c_int) -> HipError {
+            *l = 0;
+            *g = -1;
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_stream_create(
+            s: *mut HipStream,
+            _: c_uint,
+            _: c_int,
+        ) -> HipError {
+            *s = 0x2000 as HipStream;
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_stream_destroy(_: HipStream) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_stream_sync(_: HipStream) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_stream_wait(_: HipStream, _: HipEvent, _: c_uint) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_event_create(e: *mut HipEvent, _: c_uint) -> HipError {
+            *e = 0x3000 as HipEvent;
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_event_destroy(_: HipEvent) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_event_record(_: HipEvent, _: HipStream) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_event_query(_: HipEvent) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_event_sync(_: HipEvent) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_graph_create(g: *mut HipGraph, _: c_uint) -> HipError {
+            *g = 0x4000 as HipGraph;
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_graph_instantiate(
+            exec: *mut HipGraphExec,
+            _: HipGraph,
+            _: *mut HipGraphNode,
+            _: *mut c_char,
+            _: usize,
+        ) -> HipError {
+            *exec = 0x5000 as HipGraphExec;
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_graph_launch(_: HipGraphExec, _: HipStream) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_graph_upload(_: HipGraphExec, _: HipStream) -> HipError {
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_graph_exec_destroy(_: HipGraphExec) -> HipError {
+            GRAPH_EXEC_DESTROYS.fetch_add(1, Ordering::SeqCst);
+            HIP_SUCCESS
+        }
+        unsafe extern "C" fn stub_graph_destroy(_: HipGraph) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_begin_capture(_: HipStream, _: c_int) -> HipError { HIP_SUCCESS }
+        unsafe extern "C" fn stub_end_capture(_: HipStream, g: *mut HipGraph) -> HipError {
+            *g = 0x4010 as HipGraph;
+            HIP_SUCCESS
+        }
+
+        fn make_stub_api() -> Arc<HipApi> {
+            Arc::new(HipApi {
+                _lib: None,
+                library_path: "<stub>".into(),
+                hip_init: stub_init,
+                hip_driver_get_version: stub_ver,
+                hip_runtime_get_version: stub_ver,
+                hip_get_device_count: stub_dev_count,
+                hip_set_device: stub_set_dev,
+                hip_device_get_pci_bus_id: stub_pci,
+                hip_device_get_attribute: stub_attr,
+                hip_device_get_name: None,
+                hip_get_device_properties: stub_props,
+                hip_device_synchronize: stub_sync,
+                hip_malloc: stub_malloc,
+                hip_free: stub_free,
+                hip_mem_get_info: stub_mem_info,
+                hip_host_malloc: stub_host_malloc,
+                hip_host_free: stub_host_free,
+                hip_host_get_device_pointer: stub_host_dev_ptr,
+                hip_memset_d32_async: stub_memset_d32,
+                hip_memcpy_htod: stub_htod,
+                hip_memcpy_dtoh: stub_dtoh,
+                hip_memcpy_htod_async: stub_htod_async,
+                hip_memcpy_dtoh_async: stub_dtoh_async,
+                hip_module_load_data: stub_mod_load,
+                hip_module_unload: stub_mod_unload,
+                hip_module_get_function: stub_mod_get_fn,
+                hip_module_launch_kernel: stub_launch,
+                hip_device_get_stream_priority_range: stub_prio_range,
+                hip_stream_create_with_priority: stub_stream_create,
+                hip_stream_destroy: stub_stream_destroy,
+                hip_stream_synchronize: stub_stream_sync,
+                hip_stream_wait_event: stub_stream_wait,
+                hip_event_create_with_flags: stub_event_create,
+                hip_event_destroy: stub_event_destroy,
+                hip_event_record: stub_event_record,
+                hip_event_query: stub_event_query,
+                hip_event_synchronize: stub_event_sync,
+                hip_graph_create: Some(stub_graph_create),
+                hip_graph_instantiate: Some(stub_graph_instantiate),
+                hip_graph_launch: Some(stub_graph_launch),
+                hip_graph_upload: Some(stub_graph_upload),
+                hip_graph_exec_destroy: Some(stub_graph_exec_destroy),
+                hip_graph_destroy: Some(stub_graph_destroy),
+                hip_stream_begin_capture: Some(stub_begin_capture),
+                hip_stream_end_capture: Some(stub_end_capture),
+            })
+        }
+
+        fn make_stub_device(api: Arc<HipApi>) -> HipDevice {
+            let arch = GpuArch::AmdGfx {
+                major: 10,
+                minor: 3,
+                stepping: 1,
+            };
+            let identity = GpuIdentity {
+                vendor: Vendor::Amd,
+                backend_ordinal: 0,
+                pci_bdf: PciBdf::new(0, 3, 0, 0),
+                uuid: "AMD-test".into(),
+                name: "Stub RX 6700 XT".into(),
+                arch,
+                arch_tag: arch.arch_tag(),
+                compute_units: 40,
+                total_vram_bytes: 12 * 1024 * 1024 * 1024,
+                l2_cache_bytes: 96 * 1024 * 1024,
+                max_l2_persist_bytes: 0,
+                pci_vendor_device: (0x1002, 0x73df),
+            };
+            HipDevice::new(api, identity).expect("stub HipDevice::new")
+        }
+
+        fn tagged_hsaco(tag: u8) -> Vec<u8> {
+            let mut elf = crate::bundle::make_synthetic_elf(ELF_MACHINE_AMDGPU, 16);
+            elf[64] = tag;
+            elf
+        }
+
+        #[test]
+        fn hip_device_drop_unloads_each_tracked_module_strictly_once() {
+            let _guard = STUB_TEST_LOCK.lock().unwrap();
+            UNLOADED_MODS.lock().unwrap().clear();
+            REJECT_EXACT_TAG.store(0, Ordering::SeqCst);
+
+            let dev = make_stub_device(make_stub_api());
+            let m1 = dev.load_module_tracked(&tagged_hsaco(0xAA)).unwrap();
+            let m2 = dev.load_module_tracked(&tagged_hsaco(0xBB)).unwrap();
+            assert_ne!(m1, m2);
+            assert_eq!(
+                dev.loaded_modules.lock().unwrap().len(),
+                2,
+                "load_module_tracked must not push duplicate module handles"
+            );
+
+            dev.unload_tracked_module(m1);
+            assert_eq!(dev.loaded_modules.lock().unwrap().len(), 1);
+
+            drop(dev);
+
+            let unloaded = UNLOADED_MODS.lock().unwrap().clone();
+            assert_eq!(unloaded.len(), 2, "each module must be unloaded strictly once");
+            assert_eq!(
+                unloaded.iter().filter(|&&h| h == m1.0 as usize).count(),
+                1,
+                "explicitly unloaded module must not be unloaded again on Drop"
+            );
+            assert_eq!(
+                unloaded.iter().filter(|&&h| h == m2.0 as usize).count(),
+                1,
+                "tracked module must be unloaded strictly once on Drop"
+            );
+        }
+
+        #[test]
+        fn hip_supporting_roles_fall_back_to_gfx10_3_generic_when_exact_sku_fails() {
+            let _guard = STUB_TEST_LOCK.lock().unwrap();
+            UNLOADED_MODS.lock().unwrap().clear();
+            REJECT_EXACT_TAG.store(1, Ordering::SeqCst);
+
+            let inputs = vec![
+                BundleBuildInput {
+                    artifact_id: "amd-gfx1031-gemm-dot4-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx1031".into(),
+                    role: BundleRole::NoisyGemm,
+                    profile: "standard".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec![HIP_SYMBOL_RDNA2_DENSE_SLICE.into()],
+                    payload: tagged_hsaco(0xEE),
+                },
+                BundleBuildInput {
+                    artifact_id: "amd-gfx10-3-generic-gemm-dot4-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx10-3-generic".into(),
+                    role: BundleRole::NoisyGemm,
+                    profile: "generic_isa".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec![HIP_SYMBOL_RDNA2_DENSE_SLICE.into()],
+                    payload: tagged_hsaco(0x11),
+                },
+                BundleBuildInput {
+                    artifact_id: "amd-gfx1031-jobprep-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx1031".into(),
+                    role: BundleRole::Jobprep,
+                    profile: "standard".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec![HIP_SYMBOL_GEN_BASIS_B.into()],
+                    payload: tagged_hsaco(0xEE),
+                },
+                BundleBuildInput {
+                    artifact_id: "amd-gfx10-3-generic-jobprep-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx10-3-generic".into(),
+                    role: BundleRole::Jobprep,
+                    profile: "generic_isa".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec![HIP_SYMBOL_GEN_BASIS_B.into()],
+                    payload: tagged_hsaco(0x22),
+                },
+                BundleBuildInput {
+                    artifact_id: "amd-gfx1031-challenge-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx1031".into(),
+                    role: BundleRole::Challenge,
+                    profile: "standard".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec!["prl_challenge_blake3_search".into()],
+                    payload: tagged_hsaco(0xEE),
+                },
+                BundleBuildInput {
+                    artifact_id: "amd-gfx10-3-generic-challenge-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx10-3-generic".into(),
+                    role: BundleRole::Challenge,
+                    profile: "generic_isa".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec!["prl_challenge_blake3_search".into()],
+                    payload: tagged_hsaco(0x33),
+                },
+                BundleBuildInput {
+                    artifact_id: "amd-gfx1031-vramcheck-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx1031".into(),
+                    role: BundleRole::VramCheck,
+                    profile: "standard".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec!["prl_vram_check_verify".into(), "prl_vram_check_write".into()],
+                    payload: tagged_hsaco(0xEE),
+                },
+                BundleBuildInput {
+                    artifact_id: "amd-gfx10-3-generic-vramcheck-v1".into(),
+                    vendor: Vendor::Amd,
+                    arch: "gfx10-3-generic".into(),
+                    role: BundleRole::VramCheck,
+                    profile: "generic_isa".into(),
+                    format: BundleFormat::HsacoElf,
+                    min_driver: "6.2".into(),
+                    symbols: vec!["prl_vram_check_verify".into(), "prl_vram_check_write".into()],
+                    payload: tagged_hsaco(0x44),
+                },
+            ];
+            let raw = build_bundle("rdna2-fallback", HOST_OS_ABI_PORTABLE, 0, &inputs).unwrap();
+            let bundle = VerifiedBundle::from_bytes(&raw).unwrap();
+
+            let dev = make_stub_device(make_stub_api());
+            let lane = dev
+                .load_lane(&bundle, MemoryClockSnapshot::default(), None)
+                .expect("load_lane should fall back to gfx10-3-generic for gemm and supporting roles");
+            assert_eq!(lane.artifact_id(), "amd-gfx10-3-generic-gemm-dot4-v1");
+            assert_eq!(lane.profile(), LaneProfile::GenericIsaFallback);
+            assert_ne!(lane.jobprep_module(), lane.gemm_module());
+            assert_ne!(lane.challenge_module(), lane.gemm_module());
+            assert!(dev.vram_check_fns.lock().unwrap().is_some());
+
+            // 4 distinct modules loaded: gemm, jobprep, challenge, vram_check
+            assert_eq!(dev.loaded_modules.lock().unwrap().len(), 4);
+            drop(lane);
+            drop(dev);
+            REJECT_EXACT_TAG.store(0, Ordering::SeqCst);
+
+            let unloaded = UNLOADED_MODS.lock().unwrap().clone();
+            assert_eq!(unloaded.len(), 4, "all 4 fallback modules unloaded strictly once");
+            let unique: std::collections::HashSet<usize> = unloaded.iter().copied().collect();
+            assert_eq!(unique.len(), 4, "no duplicate hipModuleUnload calls");
+        }
+
+        #[test]
+        fn hip_chunked_ping_pong_graphs_skips_unused_cancel_epoch_allocations() {
+            let _guard = STUB_TEST_LOCK.lock().unwrap();
+            HOST_MALLOC_CALLS.store(0, Ordering::SeqCst);
+            GRAPH_EXEC_DESTROYS.store(0, Ordering::SeqCst);
+
+            let api = make_stub_api();
+            let mut pool = HipChunkedPingPongGraphs::new(api, 0, 8)
+                .expect("HipChunkedPingPongGraphs::new must not call hipHostMalloc");
+            assert_eq!(HOST_MALLOC_CALLS.load(Ordering::SeqCst), 0);
+            assert!(pool.supports_graphs());
+            assert!(!pool.is_slot_captured(3, 1));
+
+            pool.capture_and_upload_slot(3, 1, StreamHandle(0x2000), &mut || Ok(()))
+                .expect("capture_and_upload_slot");
+            assert!(pool.is_slot_captured(3, 1));
+            pool.launch_slot(3, 1, StreamHandle(0x2000))
+                .expect("launch_slot");
+
+            drop(pool);
+            assert_eq!(GRAPH_EXEC_DESTROYS.load(Ordering::SeqCst), 1);
+            assert_eq!(HOST_MALLOC_CALLS.load(Ordering::SeqCst), 0);
         }
     }
 }

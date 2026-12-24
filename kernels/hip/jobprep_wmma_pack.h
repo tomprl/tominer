@@ -95,7 +95,7 @@ void prl_hip_pack_b_rdna3_k16(
     uint32_t k128    = blockIdx.y;
     uint32_t num_n32 = n >> 5;
     uint32_t num_k16 = k >> 4;
-    if (n32 >= num_n32 || (k128 << 3) >= num_k16) {
+    if (n32 >= num_n32 || (k128 << 3) >= num_k16 || (n & 31u) != 0u || (k & 127u) != 0u) {
         return;
     }
 
@@ -148,7 +148,8 @@ void prl_hip_gen_pack_a_rdna3_k16(
 ) {
     uint32_t m16 = blockIdx.x;
     uint32_t b   = blockIdx.z;
-    if (b >= batch_size || (m16 << 4) >= search_m || rank < 32u || rank > 1024u || (rank & (rank - 1u)) != 0u || (k & 31u) != 0u) {
+    if (b >= batch_size || (m16 << 4) >= search_m || (search_m & 127u) != 0u
+        || rank < 32u || rank > 1024u || (rank & (rank - 1u)) != 0u || (k & 31u) != 0u) {
         return;
     }
 
@@ -277,7 +278,7 @@ void prl_hip_pack_b_rdna4_k64(
     uint32_t k64     = blockIdx.y;
     uint32_t num_n64 = n >> 6;
     uint32_t num_k64 = k >> 6;
-    if (n64 >= num_n64 || k64 >= num_k64) {
+    if (n64 >= num_n64 || k64 >= num_k64 || (n & 63u) != 0u || (k & 63u) != 0u) {
         return;
     }
 
@@ -340,7 +341,8 @@ void prl_hip_gen_pack_a_rdna4_k64(
 ) {
     uint32_t m16 = blockIdx.x;
     uint32_t b   = blockIdx.z;
-    if (b >= batch_size || (m16 << 4) >= search_m || rank < 32u || rank > 1024u || (rank & (rank - 1u)) != 0u || (k & 63u) != 0u) {
+    if (b >= batch_size || (m16 << 4) >= search_m || (search_m & 255u) != 0u
+        || rank < 32u || rank > 1024u || (rank & (rank - 1u)) != 0u || (k & 63u) != 0u) {
         return;
     }
 
