@@ -119,6 +119,7 @@ where
                 Ok(pair) => pair,
                 Err(err) => {
                     tracing::warn!(error = %err, "HTTP API accept error");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             },

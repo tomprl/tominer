@@ -403,10 +403,28 @@ pub fn run_hook_script(
         cmd.process_group(0);
     }
 
-    let mut child = cmd.spawn().map_err(|source| HookError::Spawn {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let mut child = {
+        const MAX_SPAWN_ATTEMPTS: usize = 5;
+        let mut attempt = 0usize;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(source)
+                    if source.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && attempt + 1 < MAX_SPAWN_ATTEMPTS =>
+                {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(source) => {
+                    return Err(HookError::Spawn {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+    };
 
     #[cfg(windows)]
     let job = {
@@ -508,9 +526,15 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
     #[test]
     fn validate_and_run_executable_hook_script() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("hook.sh");
@@ -539,6 +563,9 @@ mod tests {
     #[test]
     fn hook_script_scrubs_secret_and_internal_env_vars() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("envcheck.sh");
@@ -574,6 +601,9 @@ mod tests {
     #[test]
     fn hook_script_drains_large_stdout_and_stderr_without_deadlock() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("bigout.sh");
@@ -601,6 +631,9 @@ mod tests {
     #[test]
     fn hook_script_returns_promptly_when_backgrounded_grandchild_inherits_stdio() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
@@ -625,6 +658,8 @@ mod tests {
                 extern "C" {
                     fn kill(pid: i32, sig: i32) -> i32;
                 }
+                // SAFETY: `pid` was written by the test script's own backgrounded `sleep 15`
+                // child right before exit; sending SIGKILL cleans up only that test helper.
                 unsafe {
                     let _ = kill(pid as i32, 9);
                 }
@@ -643,6 +678,9 @@ mod tests {
     #[test]
     fn hook_script_timeout_kills_grandchild_process_group() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
@@ -675,6 +713,7 @@ mod tests {
             extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
             }
+            // SAFETY: signal `0` performs a non-destructive liveness probe on `grandchild_pid`.
             let rc = unsafe { kill(grandchild_pid, 0) };
             if rc != 0 {
                 alive = false;
