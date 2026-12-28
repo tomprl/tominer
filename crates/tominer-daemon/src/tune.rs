@@ -380,7 +380,10 @@ pub fn run_tune(args: &TuneArgs) -> i32 {
                             exit_code = EXIT_ERROR;
                             break;
                         }
-                        eprintln!("Wrote tuned profile to {}", out_path.display());
+                        eprintln!(
+                            "Wrote tuned profile to {} (mine with --oc-profile tuned to use it)",
+                            out_path.display()
+                        );
                     }
                     Err(err) => {
                         eprintln!("error: render profile: {err}");

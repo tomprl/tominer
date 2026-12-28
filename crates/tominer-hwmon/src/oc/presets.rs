@@ -72,7 +72,6 @@ pub struct PresetCatalog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogSource {
     Explicit(PathBuf),
-    LocalFile(PathBuf),
     SystemFile(PathBuf),
     Embedded,
 }
@@ -81,7 +80,6 @@ impl fmt::Display for CatalogSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Explicit(p) => write!(f, "{}", p.display()),
-            Self::LocalFile(p) => write!(f, "{}", p.display()),
             Self::SystemFile(p) => write!(f, "{}", p.display()),
             Self::Embedded => f.write_str("embedded:presets.toml"),
         }
@@ -117,8 +115,8 @@ impl PresetCatalog {
     }
 
     /// Loads `presets.toml` using the documented search order:
-    /// `--oc-config` -> `./tominer-presets.toml` -> `/etc/tominer/presets.toml` -> embedded `presets.toml`.
-    pub fn load(oc_config: Option<&Path>, cwd: &Path) -> Result<(Self, CatalogSource), OcError> {
+    /// `--oc-config` -> `/etc/tominer/presets.toml` -> embedded `presets.toml`.
+    pub fn load(oc_config: Option<&Path>) -> Result<(Self, CatalogSource), OcError> {
         if let Some(explicit) = oc_config {
             let raw = fs::read_to_string(explicit).map_err(|e| {
                 OcError::Io(format!(
@@ -128,13 +126,6 @@ impl PresetCatalog {
             })?;
             let cat = Self::parse_toml(&raw)?;
             return Ok((cat, CatalogSource::Explicit(explicit.to_path_buf())));
-        }
-
-        let local = cwd.join("tominer-presets.toml");
-        if local.is_file() {
-            let raw = fs::read_to_string(&local)
-                .map_err(|e| OcError::Io(format!("read '{}': {e}", local.display())))?;
-            return Ok((Self::parse_toml(&raw)?, CatalogSource::LocalFile(local)));
         }
 
         if let Some(sys) = system_presets_path() {
@@ -151,9 +142,10 @@ impl PresetCatalog {
     /// Looks up a profile entry for `(vendor, arch_tag, pci_vendor_device)` and `profile_name`:
     /// 1. Exact key `<vendor>:<arch>:<vvvv>:<dddd>`
     /// 2. PCI vendor:device suffix `*:<vvvv>:<dddd>`
-    /// 3. Generic arch fallback (`<vendor>:<arch>:*`, `<vendor>:<arch>:default`,
-    ///    `<vendor>:<arch>:generic`, or `<vendor>:<arch>`), falling back to a non-specialized
-    ///    consumer `<vendor>:<arch>:*` entry while skipping mining-only SKUs (e.g. `CMP`).
+    /// 3. Generic arch entry (`<vendor>:<arch>:*`, `<vendor>:<arch>:default`,
+    ///    `<vendor>:<arch>:generic`, or `<vendor>:<arch>`)
+    ///
+    /// Values written for a different card (e.g. RTX 5090 on an RTX 5080) are never used.
     pub fn lookup(
         &self,
         vendor: DeviceVendor,
@@ -187,7 +179,7 @@ impl PresetCatalog {
             }
         }
 
-        // Tier-3a: Prefer explicit generic architecture fallback entries first.
+        // Tier-3: Explicit generic architecture entries.
         for generic_key in [
             format!("{vstr}:{arch_lower}:*"),
             format!("{vstr}:{arch_lower}:default"),
@@ -201,45 +193,8 @@ impl PresetCatalog {
             }
         }
 
-        // Tier-3b: Fallback to another SKU sharing `<vendor>:<arch>:` ONLY if it is not a
-        // specialized mining-only card (e.g. CMP / BC-250 / P106), preventing mining-only
-        // profiles from wildcard-matching onto consumer GPUs.
-        let arch_prefix = format!("{vstr}:{arch_lower}:");
-        for (key, map) in &self.profiles {
-            if key.starts_with(&arch_prefix) {
-                if let Some(entry) = map.get(profile_name) {
-                    if !is_specialized_mining_preset(key, entry) {
-                        return Some((key.as_str(), entry));
-                    }
-                }
-            }
-        }
-
         None
     }
-}
-
-/// Returns `true` if a preset entry targets a specialized mining-only SKU (such as NVIDIA CMP,
-/// P102/P104/P106, or AMD BC-160/BC-250) that must NOT wildcard-match onto consumer GPUs.
-fn is_specialized_mining_preset(key: &str, entry: &PresetEntry) -> bool {
-    let has_mining_token = |text: &str| {
-        let upper = text.to_ascii_uppercase();
-        if upper.contains("BC-250") || upper.contains("BC-160") || upper.contains("BC250") || upper.contains("BC160") {
-            return true;
-        }
-        upper
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| {
-                tok == "CMP"
-                    || tok == "P102"
-                    || tok == "P104"
-                    || tok == "P106"
-                    || tok
-                        .strip_prefix("CMP")
-                        .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
-            })
-    };
-    has_mining_token(key) || entry.label.as_deref().is_some_and(has_mining_token)
 }
 
 fn system_presets_path() -> Option<PathBuf> {
@@ -442,8 +397,11 @@ pub struct ResolvedGpuOcPlan {
     pub spec: GpuOcSpec,
 }
 
-/// Resolves per-GPU OC plans obeying Doc 04 §5 precedence:
-/// `Manual Overrides > [[gpu]].oc_profile / global --oc-profile (when explicit) > Tier 2 tuned > global --oc-profile > Stock`.
+/// `--oc-profile` name selecting the saved `tominer tune` result for a GPU.
+pub const TUNED_PROFILE_NAME: &str = "tuned";
+
+/// Resolves per-GPU OC plans: `Manual Overrides > [[gpu]].oc_profile > global --oc-profile > Stock`.
+/// Saved tuning results are used only when the profile is [`TUNED_PROFILE_NAME`].
 pub fn resolve_oc_plans(
     devices: &[PresetTargetDevice],
     catalog: &PresetCatalog,
@@ -472,16 +430,12 @@ pub fn resolve_oc_plans(
             }
         }
 
-        // 2. Explicit per-GPU `[[gpu]].oc_profile` overrides Tier 2 and global `--oc-profile`.
-        if let Some(ref prof_name) = dev.per_gpu_oc_profile {
-            let plan = resolve_preset_for_device(dev, catalog, prof_name)?;
-            plans.push(plan);
-            continue;
-        }
-
-        // 3. Matching local Tier 2 tuned profile when no explicit `--oc-profile` override is set.
-        if global_oc_profile.is_none() {
-            if let Some((ref path, ref tuned_spec)) = dev.tier2_tuned {
+        // 2. Explicit per-GPU `[[gpu]].oc_profile`, else the global `--oc-profile` selector.
+        let requested = dev.per_gpu_oc_profile.as_deref().or_else(|| {
+            global_oc_profile.and_then(|g| g.profile_for(dev.gpu_id, dev.pci_vendor_device))
+        });
+        match (requested, dev.tier2_tuned.as_ref()) {
+            (Some(TUNED_PROFILE_NAME), Some((path, tuned_spec))) => {
                 let mut spec = tuned_spec.clone();
                 // Preserve manual fan overrides (--gpu-fan / --gpu-fan-target), matching Tier-1 presets.
                 if let Some(ref manual) = dev.manual_override {
@@ -501,18 +455,19 @@ pub fn resolve_oc_plans(
                 });
                 continue;
             }
-        }
-
-        // 4. Global `--oc-profile` selector.
-        if let Some(global_spec) = global_oc_profile {
-            if let Some(prof_name) = global_spec.profile_for(dev.gpu_id, dev.pci_vendor_device) {
-                let plan = resolve_preset_for_device(dev, catalog, prof_name)?;
-                plans.push(plan);
+            (Some(prof_name), _) => {
+                plans.push(resolve_preset_for_device(dev, catalog, prof_name)?);
                 continue;
             }
+            (None, Some((path, _))) => tracing::info!(
+                "GPU {}: ignoring saved tuning '{}' (pass --oc-profile {TUNED_PROFILE_NAME} to use it)",
+                dev.gpu_id,
+                path.display()
+            ),
+            (None, None) => {}
         }
 
-        // 5. Fallback: mine at stock hardware settings (preserving any fan-only setting).
+        // 3. Fallback: mine at stock hardware settings (preserving any fan-only setting).
         let stock_spec = dev.manual_override.clone().unwrap_or_default();
         plans.push(ResolvedGpuOcPlan {
             gpu_id: dev.gpu_id,
@@ -746,7 +701,13 @@ mod tests {
             tier2_tuned: Some((tuned_path.clone(), tuned_spec)),
         }];
 
-        let plans = resolve_oc_plans(&devs, &cat, None).unwrap();
+        // A saved tuning file alone must not change clocks; only the fan override is kept.
+        let unasked = resolve_oc_plans(&devs, &cat, None).unwrap();
+        assert_eq!(unasked[0].source, OcPlanSource::Stock);
+        assert!(!unasked[0].spec.has_hardware_oc());
+
+        let tuned = OcProfileSpec::parse(TUNED_PROFILE_NAME).unwrap();
+        let plans = resolve_oc_plans(&devs, &cat, Some(&tuned)).unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].source, OcPlanSource::Tier2Tuned(tuned_path));
         assert_eq!(plans[0].spec.lcore_mhz, Some(2200));
@@ -755,16 +716,16 @@ mod tests {
     }
 
     #[test]
-    fn tier3_wildcard_fallback_skips_cmp_mining_cards_and_prefers_generic_arch_key() {
-        // 1. Embedded catalog has only CMP 30HX / CMP 50HX for nvidia:sm_75 -> consumer RTX 2060
-        // SUPER (10de:1f06) must NOT wildcard-match onto a CMP mining-only profile!
+    fn lookup_never_borrows_another_cards_preset() {
         let embedded = PresetCatalog::embedded().unwrap();
-        assert!(
-            embedded
-                .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x1f06), "eco")
-                .is_none(),
-            "consumer Turing GPU must not wildcard-match onto CMP mining presets"
-        );
+        for (arch, pci_id) in [
+            ("sm_75", (0x10de, 0x1f06)),  // RTX 2060 SUPER; catalog only has CMP cards
+            ("sm_120", (0x10de, 0x2c02)), // RTX 5080; catalog only has the RTX 5090
+        ] {
+            assert!(embedded
+                .lookup(DeviceVendor::Nvidia, arch, pci_id, "eco")
+                .is_none());
+        }
         // Exact CMP 30HX / 50HX PCI lookups still match via Tier 1.
         assert!(embedded
             .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x2189), "eco")
@@ -773,17 +734,12 @@ mod tests {
             .lookup(DeviceVendor::Nvidia, "sm_75", (0x10de, 0x1e09), "eco")
             .is_some());
 
-        // 2. When a catalog contains both a CMP entry (alphabetically first) and a consumer GPU
-        // or generic fallback key, Tier-3 skips CMP and prefers generic arch fallback first.
+        // An explicit generic arch key still applies to every card of that architecture.
         let custom = PresetCatalog::parse_toml(
             r#"
 schema_version = 1
 [meta]
 catalog_id = "test-tier3"
-
-[profiles."nvidia:sm_86:10de:20b5".eco]
-label = "CMP 170HX Eco"
-lcore_mhz = 1100
 
 [profiles."nvidia:sm_86:10de:2206".eco]
 label = "RTX 3080 Eco"
@@ -800,11 +756,9 @@ lcore_mhz = 2100
         )
         .unwrap();
 
-        let (k86, e86) = custom
+        assert!(custom
             .lookup(DeviceVendor::Nvidia, "sm_86", (0x10de, 0x2484), "eco")
-            .unwrap();
-        assert_eq!(k86, "nvidia:sm_86:10de:2206");
-        assert_eq!(e86.lcore_mhz, Some(1650));
+            .is_none());
 
         let (k89, e89) = custom
             .lookup(DeviceVendor::Nvidia, "sm_89", (0x10de, 0x2684), "eco")

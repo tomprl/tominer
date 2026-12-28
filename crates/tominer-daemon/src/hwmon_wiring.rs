@@ -20,12 +20,13 @@ use tominer_core::pause_mask::RigPauseTable;
 use tominer_core::schedule::GpuSchedule;
 use tominer_core::types::{GpuRuntimeSnapshot, PciBusId, RigRuntimeSnapshot};
 use tominer_hwmon::{
-    format_dry_run_table, resolve_oc_plans, DevicePin, EmergencyShutdownTrigger, FanCommand,
-    FanCommandReason, GpuOcSpec, GpuSafetyPolicy, GpuSensorSampler, GpuTelemetrySnapshot,
+    format_dry_run_table, resolve_oc_plans, static_fan_duty, DevicePin,
+    EmergencyShutdownTrigger, FanCommand, FanCommandReason, GpuOcSpec, GpuSafetyPolicy,
+    GpuSensorSampler, GpuTelemetrySnapshot,
     InProcessOcBackend, InProcessOcConfig, OcApplyStatus, OcBackend, OcController, OcProfileSpec,
     PresetCatalog, PresetTargetDevice, ResolvedGpuOcPlan, RigSensorSnapshot, SafetyLoop,
     SafetyTickOutcome, SamplerConfig, TunedProfileToml, DEFAULT_FAN_MAX_PCT, DEFAULT_FAN_MIN_PCT,
-    FAN_DEADBAND_C, FAN_SLEW_STEP_PCT, SAMPLER_POLL_INTERVAL,
+    FAN_DEADBAND_C, FAN_SLEW_STEP_PCT, OC_BASELINE_FILENAME, SAMPLER_POLL_INTERVAL,
 };
 #[cfg(any(unix, windows))]
 use tominer_hwmon::OcHelperClient;
@@ -89,9 +90,8 @@ pub fn sync_sensors_into_snapshot(
 pub fn resolve_gpu_oc_plans(
     cfg: &ResolvedConfig,
     gpus: &[GpuRuntimeSnapshot],
-    cwd: &Path,
 ) -> Result<(Vec<ResolvedGpuOcPlan>, BTreeMap<PciBusId, GpuOcSpec>), String> {
-    let (catalog, _source) = PresetCatalog::load(cfg.oc_config.as_deref(), cwd)
+    let (catalog, _source) = PresetCatalog::load(cfg.oc_config.as_deref())
         .map_err(|e| format!("failed to load OC presets catalog: {e}"))?;
 
     let global_profile = match cfg.oc_profile.as_deref() {
@@ -328,7 +328,7 @@ pub fn build_safety_policies(
 pub enum LiveFanOverride {
     Fixed {
         duty_pct: u8,
-        applied: bool,
+        current_duty: Option<u8>,
     },
     Auto {
         target_c: u8,
@@ -412,13 +412,20 @@ impl ManagedSafetyLoop {
                 continue;
             }
             match ov {
-                LiveFanOverride::Fixed { duty_pct, applied } => {
-                    if !*applied {
-                        *applied = true;
+                LiveFanOverride::Fixed {
+                    duty_pct,
+                    current_duty,
+                } => {
+                    let temp_c = snapshot
+                        .get_by_pci(pci.as_str())
+                        .and_then(|g| g.temperature_c);
+                    let duty = static_fan_duty(*duty_pct, temp_c, *current_duty);
+                    if *current_duty != Some(duty) {
+                        *current_duty = Some(duty);
                         outcome.fan_commands.push(FanCommand {
                             gpu_id: base.gpu_id,
                             pci_bus_id: pci.clone(),
-                            duty_pct: (*duty_pct).min(100),
+                            duty_pct: duty,
                             reason: FanCommandReason::StaticPin,
                         });
                     }
@@ -550,7 +557,9 @@ impl ActiveOcManager {
                 .is_some_and(|m| m.values().any(|o| o.fan.is_some()));
         let needs_oc = specs.values().any(GpuOcSpec::has_hardware_oc);
         let needs_live_api = cfg.api_control.oc;
-        let needs_recovery = cfg.gpu_reset_oc;
+        // A leftover baseline means the last run died before restoring clocks/fans.
+        let needs_recovery =
+            cfg.gpu_reset_oc || cfg.state_dir.join(OC_BASELINE_FILENAME).is_file();
         if !needs_fan && !needs_oc && !needs_live_api && !needs_recovery && cfg.oc_helper_socket.is_none()
         {
             return Ok(None);
@@ -598,13 +607,13 @@ impl ActiveOcManager {
             )),
         };
 
-        if cfg.gpu_reset_oc {
+        if needs_recovery {
             match OcController::recover_from_state_dir(backend.as_ref(), &cfg.state_dir) {
                 Ok(restored) if restored > 0 => {
                     tracing::info!(
                         restored,
                         state_dir = %cfg.state_dir.display(),
-                        "restored stale OC baselines on startup (--gpu-reset-oc)"
+                        "restored clocks/fans left over from a previous run"
                     );
                 }
                 Ok(_) => {}
@@ -976,8 +985,9 @@ impl ActiveOcManager {
                 guard.insert(
                     pci.clone(),
                     LiveFanOverride::Fixed {
-                        duty_pct: (*pct).min(100),
-                        applied: fixed_already_applied_on_hw,
+                        duty_pct: *pct,
+                        current_duty: fixed_already_applied_on_hw
+                            .then_some((*pct).clamp(DEFAULT_FAN_MIN_PCT, 100)),
                     },
                 );
             }
@@ -1658,9 +1668,8 @@ mod tests {
             active_lane: None,
         };
 
-        let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
         let (plans, specs) =
-            resolve_gpu_oc_plans(&cfg, std::slice::from_ref(&gpu), &cwd).expect("plans");
+            resolve_gpu_oc_plans(&cfg, std::slice::from_ref(&gpu)).expect("plans");
         assert_eq!(plans.len(), 1);
         let table = format_dry_run_table(&plans);
         assert!(table.contains("0000:09:00.0"));

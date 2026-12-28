@@ -104,5 +104,6 @@ pub fn build_router(state: Arc<ApiState>) -> Router {
     public_routes
         .merge(protected_routes)
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .layer(middleware::from_fn(auth::require_trusted_host))
         .with_state(state)
 }

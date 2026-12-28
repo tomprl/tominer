@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use tominer_core::config::PowerLimit;
 use tominer_core::types::PciBusId;
 
+use crate::safety_loop::DEFAULT_FAN_MIN_PCT;
+
 /// Default Linux DRM sysfs class root.
 pub const DEFAULT_DRM_SYSFS_ROOT: &str = "/sys/class/drm";
 
@@ -604,12 +606,12 @@ impl AmdSysfsDevice {
         Ok(raw_uw.clamp(min_uw, max_uw))
     }
 
-    /// Sets manual PWM fan duty (`0..=100%`) via `pwm1_enable=1` and `pwm1`.
+    /// Sets manual PWM fan duty via `pwm1_enable=1` and `pwm1`, never below [`DEFAULT_FAN_MIN_PCT`].
     pub fn set_fan_duty_with(&self, io: &dyn SysfsIo, duty_pct: u8) -> Result<(), AmdSysfsError> {
         let hwmon = self.hwmon_dir.as_ref().ok_or_else(|| AmdSysfsError::MissingHwmon {
             pci: self.pci_bus_id.clone(),
         })?;
-        let clamped = duty_pct.min(100);
+        let clamped = duty_pct.clamp(DEFAULT_FAN_MIN_PCT, 100);
         let pwm_val = ((f32::from(clamped) * 255.0) / 100.0).round().clamp(0.0, 255.0) as u8;
 
         let enable_path = hwmon.join("pwm1_enable");

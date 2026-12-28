@@ -50,7 +50,7 @@ pub enum Commands {
 /// Arguments for `tominer self-test`.
 #[derive(Debug, Clone, Args)]
 pub struct SelfTestArgs {
-    /// Explicit path to a SHA-256-verified `.prlkb` kernel bundle (default: auto-discover).
+    /// Explicit path to a SHA-256-verified `.prlkb` kernel bundle (default: next to the executable).
     #[arg(long, value_name = "PATH")]
     pub kernel_bundle: Option<PathBuf>,
 
@@ -386,7 +386,7 @@ pub struct RunArgs {
     #[arg(long = "gpu-vddc-offset", allow_hyphen_values = true, value_name = "MV")]
     pub gpu_vddc_offset: Option<String>,
 
-    /// Per-GPU fixed fan speed percent (`0..=100`).
+    /// Per-GPU fixed fan speed percent (at least `30`; overridden to `100` at `80 °C`).
     #[arg(long = "gpu-fan", value_name = "PCT")]
     pub gpu_fan: Option<String>,
 
@@ -430,7 +430,8 @@ pub struct RunArgs {
     #[arg(long = "schedule", value_name = "WINDOWS")]
     pub schedule: Option<String>,
 
-    /// Tier 1 local OC preset name (`eco`, `balanced`, `max`, or custom ID).
+    /// Tier 1 local OC preset name (`eco`, `balanced`, `max`, or custom ID), or `tuned` for the saved
+    /// `tominer tune` result.
     #[arg(long = "oc-profile", value_name = "PROFILE")]
     pub oc_profile: Option<String>,
 
@@ -487,7 +488,7 @@ pub struct RunArgs {
     #[arg(long = "watchdog-timeout", value_name = "SECS")]
     pub watchdog_timeout: Option<u64>,
 
-    /// Explicit path to a SHA-256-verified `.prlkb` kernel bundle (default: auto-discover).
+    /// Explicit path to a SHA-256-verified `.prlkb` kernel bundle (default: next to the executable).
     #[arg(long = "kernel-bundle", value_name = "PATH")]
     pub kernel_bundle: Option<PathBuf>,
 }

@@ -33,6 +33,22 @@ pub const RECOMMENDED_FAN_TARGET_MAX_C: u8 = 85;
 /// Default hysteresis offset when `--gpu-temp-start` is omitted (`stop - 10 °C`).
 pub const DEFAULT_TEMP_HYSTERESIS_C: u8 = 10;
 
+/// Temperature (`°C`) at which a fixed fan duty is overridden to full speed.
+pub const STATIC_FAN_OVERRIDE_C: f32 = 80.0;
+
+/// Duty for a GPU with a fixed fan setting: the pinned value (at least [`DEFAULT_FAN_MIN_PCT`]),
+/// or 100% from [`STATIC_FAN_OVERRIDE_C`] until it cools by [`DEFAULT_TEMP_HYSTERESIS_C`].
+/// `current` is the last duty commanded and is held inside that band or without a temperature.
+pub fn static_fan_duty(pinned_pct: u8, temp_c: Option<f32>, current: Option<u8>) -> u8 {
+    let pinned = pinned_pct.clamp(DEFAULT_FAN_MIN_PCT, 100);
+    let release_c = STATIC_FAN_OVERRIDE_C - f32::from(DEFAULT_TEMP_HYSTERESIS_C);
+    match temp_c {
+        Some(t) if t >= STATIC_FAN_OVERRIDE_C => 100,
+        Some(t) if t <= release_c => pinned,
+        _ => current.unwrap_or(pinned),
+    }
+}
+
 /// Consecutive `10 s` ticks (`30 s`) of `null` temperature before `--strict-thermals` latches `THERMAL`.
 pub const STRICT_THERMAL_NULL_LATCH_TICKS: u32 = 3;
 
@@ -155,7 +171,6 @@ struct GpuSafetyState {
     policy: GpuSafetyPolicy,
     current_fan_duty: Option<u8>,
     miner_owns_manual_fan: bool,
-    static_fan_applied: bool,
     consecutive_null_ticks: u32,
     tripped_by_overtemp: bool,
     tripped_by_strict_null: bool,
@@ -181,7 +196,6 @@ impl GpuSafetyState {
             policy,
             current_fan_duty: initial_duty,
             miner_owns_manual_fan: owns_manual,
-            static_fan_applied: false,
             consecutive_null_ticks: 0,
             tripped_by_overtemp: false,
             tripped_by_strict_null: false,
@@ -531,15 +545,14 @@ impl SafetyLoop {
                     }
                 }
             } else if let Some(static_pct) = state.policy.fan_pct {
-                if !state.static_fan_applied {
-                    let clamped = static_pct.min(100);
-                    state.static_fan_applied = true;
-                    state.current_fan_duty = Some(clamped);
+                let duty = static_fan_duty(static_pct, temp_c, state.current_fan_duty);
+                if state.current_fan_duty != Some(duty) {
+                    state.current_fan_duty = Some(duty);
                     state.miner_owns_manual_fan = true;
                     outcome.fan_commands.push(FanCommand {
                         gpu_id,
                         pci_bus_id: pci.clone(),
-                        duty_pct: clamped,
+                        duty_pct: duty,
                         reason: FanCommandReason::StaticPin,
                     });
                 }
@@ -634,6 +647,33 @@ mod tests {
         assert_eq!(out.fan_commands.len(), 1);
         assert_eq!(out.fan_commands[0].duty_pct, 95);
         assert_eq!(out.fan_commands[0].reason, FanCommandReason::SensorLossSafeHold);
+    }
+
+    #[test]
+    fn fixed_fan_has_a_floor_and_goes_full_speed_when_hot() {
+        let pci = PciBusId::parse("09:00.0").unwrap();
+        let pause = Arc::new(RigPauseTable::new([pci.clone()]));
+        let policy = GpuSafetyPolicy {
+            pci_bus_id: pci,
+            fan_pct: Some(0),
+            ..Default::default()
+        };
+        let mut loop_ctl = SafetyLoop::new(pause, vec![policy]).unwrap();
+        let mut duties = |now, temp| -> Vec<u8> {
+            loop_ctl
+                .tick(now, &snap_with_temp("0000:09:00.0", temp, Some(50)))
+                .fan_commands
+                .iter()
+                .map(|c| c.duty_pct)
+                .collect()
+        };
+
+        assert_eq!(duties(100, Some(60.0)), vec![DEFAULT_FAN_MIN_PCT]);
+        assert!(duties(110, Some(75.0)).is_empty());
+        assert_eq!(duties(120, Some(80.0)), vec![100]);
+        assert!(duties(130, Some(75.0)).is_empty(), "held until it cools");
+        assert!(duties(140, None).is_empty(), "held if the sensor drops out");
+        assert_eq!(duties(150, Some(70.0)), vec![DEFAULT_FAN_MIN_PCT]);
     }
 
     #[test]

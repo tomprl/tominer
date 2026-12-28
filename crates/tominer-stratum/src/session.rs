@@ -15,7 +15,8 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tominer_core::protocol::{
     difficulty_to_target_be, ActiveJob, ChallengeSolution, ChallengeTask, PearlMiningParams,
-    PoolIdentity, ProofEncoding, ProofEncodingPreference, MAX_SUPPORTED_CERT_VERSION,
+    PoolIdentity, ProofEncoding, ProofEncodingPreference, CHALLENGE_TIME_BUDGET,
+    MAX_SUPPORTED_CERT_VERSION,
 };
 use tominer_core::share_lifecycle::ShareCounters;
 use tominer_core::types::PoolRuntimeSnapshot;
@@ -85,8 +86,11 @@ fn solve_cpu_nonce_range(
     end_nonce_inclusive: u64,
     cancel: &CancellationToken,
 ) -> Option<ChallengeSolution> {
+    let deadline = Instant::now() + CHALLENGE_TIME_BUDGET;
     for nonce in start_nonce..=end_nonce_inclusive {
-        if (nonce - start_nonce) % 1024 == 0 && cancel.is_cancelled() {
+        if (nonce - start_nonce) % 1024 == 0
+            && (cancel.is_cancelled() || Instant::now() >= deadline)
+        {
             return None;
         }
         let mut hasher = blake3::Hasher::new();

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use tominer_core::protocol::{ChallengeSolution, ChallengeTask};
+use tominer_core::protocol::{ChallengeSolution, ChallengeTask, CHALLENGE_TIME_BUDGET};
 use tominer_hal::{GpuDevice, HalError, LaunchDims, ModuleHandle, StreamHandle};
 
 /// Deduplication LRU capacity (`256` entries).
@@ -327,6 +327,8 @@ pub fn verify_challenge_solution_cpu(
 #[derive(Default)]
 pub struct GpuChallengeRunner {
     guard: ChallengeGuard,
+    /// `(window start, GPU time spent)` for the current [`RATE_WINDOW`].
+    budget: Mutex<Option<(Instant, Duration)>>,
 }
 
 impl GpuChallengeRunner {
@@ -338,8 +340,24 @@ impl GpuChallengeRunner {
         &self.guard
     }
 
-    /// Solves `task` directly on `dev` using `prl_challenge_blake3_search` with cooperative
-    /// cancellation and mandatory CPU `blake3` verification before returning.
+    /// GPU time still available for challenges in the current [`RATE_WINDOW`].
+    fn remaining_budget(&self, now: Instant) -> Duration {
+        let mut budget = self.budget.lock().expect("challenge budget lock");
+        let (start, spent) = budget.unwrap_or((now, Duration::ZERO));
+        let expired = now.saturating_duration_since(start) >= RATE_WINDOW;
+        let current = if expired { (now, Duration::ZERO) } else { (start, spent) };
+        *budget = Some(current);
+        CHALLENGE_TIME_BUDGET.saturating_sub(current.1)
+    }
+
+    fn charge_budget(&self, used: Duration) {
+        if let Some((_, spent)) = self.budget.lock().expect("challenge budget lock").as_mut() {
+            *spent = spent.saturating_add(used);
+        }
+    }
+
+    /// Solves `task` on `dev`, spending at most [`CHALLENGE_TIME_BUDGET`] per [`RATE_WINDOW`]
+    /// across all challenges. Returns `Ok(None)` when cancelled or out of time.
     pub fn solve_on_gpu(
         &self,
         dev: &dyn GpuDevice,
@@ -348,6 +366,30 @@ impl GpuChallengeRunner {
         task: &ChallengeTask,
         cancel: &CancellationToken,
     ) -> Result<Option<ChallengeSolution>, ChallengeError> {
+        let started = Instant::now();
+        let deadline = started + self.remaining_budget(started);
+        let result = self.solve_until(dev, challenge_mod, stream, task, cancel, deadline);
+        self.charge_budget(started.elapsed());
+        if matches!(result, Ok(None)) && !cancel.is_cancelled() {
+            tracing::warn!(
+                difficulty = task.difficulty,
+                "gave up on pool challenge: per-minute GPU time budget used; resuming mining"
+            );
+        }
+        result
+    }
+
+    /// Searches with `prl_challenge_blake3_search` until solved, cancelled, or `deadline`, with
+    /// mandatory CPU `blake3` verification before returning a solution.
+    fn solve_until(
+        &self,
+        dev: &dyn GpuDevice,
+        challenge_mod: ModuleHandle,
+        stream: StreamHandle,
+        task: &ChallengeTask,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<Option<ChallengeSolution>, ChallengeError> {
         if task.seed_bytes.is_empty() || task.seed_bytes.len() > 256 {
             return Err(ChallengeError::InvalidSeedLen(task.seed_bytes.len()));
         }
@@ -355,7 +397,7 @@ impl GpuChallengeRunner {
             return Err(ChallengeError::InvalidDifficulty(task.difficulty));
         }
 
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
             return Ok(None);
         }
 
@@ -450,7 +492,7 @@ impl GpuChallengeRunner {
         let mut nonce_start: u64 = 0;
 
         loop {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
                 cancel_atomic.store(1, Ordering::Release);
                 return Ok(None);
             }
@@ -662,6 +704,23 @@ mod tests {
         let last_start = u64::MAX - nonces_per_batch + 1;
         assert_eq!(next_nonce_batch_start(0, nonces_per_batch), Some(nonces_per_batch));
         assert_eq!(next_nonce_batch_start(last_start, nonces_per_batch), None);
+    }
+
+    #[test]
+    fn challenge_budget_is_capped_per_window_and_then_refills() {
+        let runner = GpuChallengeRunner::new();
+        let t0 = Instant::now();
+        assert_eq!(runner.remaining_budget(t0), CHALLENGE_TIME_BUDGET);
+
+        runner.charge_budget(Duration::from_secs(3));
+        assert_eq!(
+            runner.remaining_budget(t0 + Duration::from_secs(10)),
+            CHALLENGE_TIME_BUDGET - Duration::from_secs(3)
+        );
+
+        runner.charge_budget(CHALLENGE_TIME_BUDGET);
+        assert_eq!(runner.remaining_budget(t0 + Duration::from_secs(20)), Duration::ZERO);
+        assert_eq!(runner.remaining_budget(t0 + RATE_WINDOW), CHALLENGE_TIME_BUDGET);
     }
 
     #[test]

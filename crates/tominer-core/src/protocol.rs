@@ -115,6 +115,12 @@ pub enum ProtocolError {
 /// incompatible hard-fork rules.
 pub const MAX_SUPPORTED_CERT_VERSION: u32 = 3;
 
+/// Longest time a pool may divert the miner into `pearl.challenge` work (per minute on the GPU).
+///
+/// Kept below the smallest `--watchdog-timeout` (`10 s`) so a challenge never looks like a freeze.
+// shortcut: fixed budget, raise it if a trusted pool legitimately needs harder challenges.
+pub const CHALLENGE_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Minimum Pearl NoisyGEMM noise rank required by consensus.
 pub const MIN_PEARL_RANK: u32 = 128;
 

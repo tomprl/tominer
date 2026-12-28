@@ -4,6 +4,22 @@ All notable changes to **`tominer`** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Kernel bundles and OC presets are no longer loaded from the working directory. Use `--kernel-bundle`, `--oc-config`, or keep the bundle next to the executable.
+- `--oc-profile` keeps a card at stock instead of borrowing another card's preset.
+- Saved `tominer tune` profiles need `--oc-profile tuned`.
+- The HTTP API answers only when addressed by IP or `localhost`.
+
+### Fixed
+- `pearl.challenge` work is limited to `8 s` of GPU time per minute, so a pool cannot stall mining or trip the freeze watchdog.
+- Fan duty has a `30%` floor, and a fixed `--gpu-fan` goes to `100%` at `80 °C`.
+- Clocks and fans left over from a crash are reset on the next start.
+- Winning shares lost before verification are logged in shared-worker mode.
+- `package-release` refuses to erase a folder that is not a previous package.
+- The OC helper client no longer lets a fake pipe server impersonate it.
+
 ## [1.1.3] - 2026-12-24
 
 ### Added

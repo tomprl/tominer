@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use tominer_core::config::PowerLimit;
 use tominer_core::types::PciBusId;
 
+use crate::safety_loop::DEFAULT_FAN_MIN_PCT;
+
 #[cfg(target_os = "linux")]
 use crate::nvml_memlock::verify_nvml_data_linux;
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -792,13 +794,13 @@ impl NvmlBackend {
         map_nvml_rc("nvmlDeviceSetMemClkVfOffset", rc)
     }
 
-    /// Sets manual fan duty (`0..=100%`) across all fans on `pci`.
+    /// Sets manual fan duty across all fans on `pci`, never below [`DEFAULT_FAN_MIN_PCT`].
     pub fn set_fan_duty(&self, pci: &PciBusId, duty_pct: u8) -> Result<(), NvmlError> {
         let handle = self.handle_by_pci(pci)?;
         let num_fans = self.read_num_fans(handle).unwrap_or(1);
         let set_policy = self.syms.set_fan_control_policy;
         let set_speed = self.syms.set_fan_speed_v2.ok_or(NvmlError::NotSupported)?;
-        let clamped = u32::from(duty_pct.min(100));
+        let clamped = u32::from(duty_pct.clamp(DEFAULT_FAN_MIN_PCT, 100));
 
         for fan_idx in 0..num_fans {
             if let Some(policy_fn) = set_policy {
@@ -811,7 +813,7 @@ impl NvmlBackend {
                 }
             }
             let rc = unsafe {
-                // SAFETY: `handle` is valid and `clamped` is in `0..=100`.
+                // SAFETY: `handle` is valid and `clamped` is in `DEFAULT_FAN_MIN_PCT..=100`.
                 set_speed(handle, fan_idx, clamped)
             };
             map_nvml_rc("nvmlDeviceSetFanSpeed_v2", rc)?;
