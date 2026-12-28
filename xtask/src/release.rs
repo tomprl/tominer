@@ -37,6 +37,9 @@ pub enum ReleaseError {
     #[error("cargo release build failed with exit code {0:?}")]
     BuildFailed(Option<i32>),
 
+    #[error("refusing to erase '{0}': it is not empty and is not a previous tominer package")]
+    OutDirNotPackage(PathBuf),
+
     #[error("`cargo test --workspace --all-features` failed with exit code {0:?}")]
     TestsFailed(Option<i32>),
 }
@@ -390,6 +393,28 @@ pub fn run_verify_release(
     Ok(())
 }
 
+/// `package-release` erases `out_dir`, so allow that only for the default location, an empty
+/// folder, or a previous package.
+fn ensure_replaceable(
+    out_dir: &Path,
+    default_dir: &Path,
+    main_name: &str,
+) -> Result<(), ReleaseError> {
+    let is_package =
+        out_dir.join("SHA256SUMS").is_file() && out_dir.join(main_name).is_file();
+    if out_dir == default_dir || is_package {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(out_dir).map_err(|source| ReleaseError::Io {
+        path: out_dir.to_path_buf(),
+        source,
+    })?;
+    if entries.next().is_some() {
+        return Err(ReleaseError::OutDirNotPackage(out_dir.to_path_buf()));
+    }
+    Ok(())
+}
+
 pub fn run_package_release(
     root: &Path,
     target: Option<&str>,
@@ -415,6 +440,7 @@ pub fn run_package_release(
     }
 
     if out_dir.exists() {
+        ensure_replaceable(out_dir, &target_base.join("release-bundle"), &main_name)?;
         fs::remove_dir_all(out_dir).map_err(|source| ReleaseError::Io {
             path: out_dir.to_path_buf(),
             source,
@@ -775,4 +801,26 @@ fn stage_dir_recursive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_output_refuses_unrelated_folder() {
+        let dir = std::env::temp_dir().join(format!("tominer_xtask_out_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let elsewhere = Path::new("release-bundle");
+        assert!(ensure_replaceable(&dir, elsewhere, "tominer").is_ok());
+
+        fs::write(dir.join("photo.jpg"), "x").unwrap();
+        assert!(ensure_replaceable(&dir, elsewhere, "tominer").is_err());
+        assert!(ensure_replaceable(&dir, &dir, "tominer").is_ok());
+
+        fs::write(dir.join("SHA256SUMS"), "").unwrap();
+        fs::write(dir.join("tominer"), "").unwrap();
+        assert!(ensure_replaceable(&dir, elsewhere, "tominer").is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

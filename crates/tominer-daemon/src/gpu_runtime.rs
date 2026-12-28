@@ -471,7 +471,8 @@ impl FleetHealthTracker {
 }
 
 /// Resolves the `.prlkb` kernel bundle path from CLI `--kernel-bundle`, `TOMINER_KERNEL_BUNDLE`,
-/// or vendor-specific workspace / executable-adjacent bundle locations.
+/// or a bundle next to the executable. The working directory is never searched: bundles carry no
+/// signature, so a file planted in the launch folder would run on the GPU.
 pub fn resolve_vendor_bundle_path(cli_path: Option<&Path>, vendor: Vendor) -> Option<PathBuf> {
     if let Some(p) = cli_path {
         return Some(p.to_path_buf());
@@ -486,17 +487,6 @@ pub fn resolve_vendor_bundle_path(cli_path: Option<&Path>, vendor: Vendor) -> Op
         Vendor::Nvidia => "tominer-cuda.prlkb",
         Vendor::Amd => "tominer-hip.prlkb",
     };
-
-    let candidates = [
-        PathBuf::from("target/prlkb").join(vendor_filename),
-        PathBuf::from(vendor_filename),
-        PathBuf::from("target/prlkb/tominer-kernels.prlkb"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1434,7 +1424,9 @@ fn run_single_gpu_loop<F>(
                                                     };
                                                     if let Ok(pw_guard) = proof_worker.read() {
                                                         if let Some(ref pw) = *pw_guard {
-                                                            let _ = pw.try_submit_candidate(cand);
+                                                            if let Err(err) = pw.try_submit_candidate(cand) {
+                                                                warn!(gpu = gpu_idx, error = %err, "winning share lost before verification");
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1552,7 +1544,9 @@ fn run_single_gpu_loop<F>(
                                     };
                                     if let Ok(pw_guard) = proof_worker.read() {
                                         if let Some(ref pw) = *pw_guard {
-                                            let _ = pw.try_submit_candidate(cand);
+                                            if let Err(err) = pw.try_submit_candidate(cand) {
+                                                warn!(gpu = gpu_idx, error = %err, "winning share lost before verification");
+                                            }
                                         }
                                     }
                                 }

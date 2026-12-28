@@ -452,7 +452,7 @@ async fn run_isolated_broker_async(
         let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
 
         let (oc_plans, oc_specs) =
-            match hwmon_wiring::resolve_gpu_oc_plans(&cfg, &snapshot.load().gpus, cwd) {
+            match hwmon_wiring::resolve_gpu_oc_plans(&cfg, &snapshot.load().gpus) {
                 Ok(pair) => pair,
                 Err(err) => {
                     error!("{err}");

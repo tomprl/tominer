@@ -336,7 +336,7 @@ fn safety_loop_fan_hysteresis_strict_thermals_and_schedule_all_off() {
 #[test]
 fn presets_resolution_dry_run_and_search_order() {
     let dir = tempfile::tempdir().unwrap();
-    // Local tominer-presets.toml overrides embedded when --oc-config is None.
+    // An explicit --oc-config file overrides the embedded catalog.
     let local_presets = dir.path().join("tominer-presets.toml");
     fs::write(
         &local_presets,
@@ -356,8 +356,8 @@ fan_target_c = 60
     )
     .unwrap();
 
-    let (cat, src) = PresetCatalog::load(None, dir.path()).unwrap();
-    assert_eq!(src, CatalogSource::LocalFile(local_presets));
+    let (cat, src) = PresetCatalog::load(Some(&local_presets)).unwrap();
+    assert_eq!(src, CatalogSource::Explicit(local_presets));
 
     let embedded_cat = PresetCatalog::embedded().unwrap();
     let spec = OcProfileSpec::parse("0=eco,1002:73df=balanced").unwrap();

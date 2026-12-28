@@ -1,15 +1,18 @@
 //! Constant-time HTTP API authentication middleware (`X-API-Key` and `Authorization: Bearer`).
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use http::{header, HeaderMap, StatusCode};
+use http::uri::Authority;
+use http::{header, HeaderMap, HeaderValue, StatusCode};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::routes::json_error;
 use crate::state::ApiState;
 
 fn ct_eq_sha256(provided: &str, expected: &str) -> bool {
@@ -64,6 +67,27 @@ pub async fn require_api_key(
     next.run(req).await
 }
 
+fn is_trusted_host(host: &HeaderValue) -> bool {
+    let Ok(authority) = Authority::try_from(host.as_bytes()) else {
+        return false;
+    };
+    let name = authority.host();
+    name.eq_ignore_ascii_case("localhost")
+        || name.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+}
+
+/// Rejects requests whose `Host` is a DNS name other than `localhost`, so a web page cannot use
+/// DNS rebinding to read this API through the user's browser. Browsers always send `Host`.
+pub async fn require_trusted_host(req: Request, next: Next) -> Response {
+    if req.headers().get(header::HOST).is_some_and(|h| !is_trusted_host(h)) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "use an IP address or localhost to reach this API",
+        );
+    }
+    next.run(req).await
+}
+
 fn unauthorized_response() -> Response {
     Response::builder()
         .status(StatusCode::UNAUTHORIZED)
@@ -76,6 +100,16 @@ fn unauthorized_response() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ip_and_localhost_hosts_are_trusted() {
+        for ok in ["127.0.0.1:4068", "192.168.1.5", "[::1]:4068", "localhost", "LOCALHOST:4068"] {
+            assert!(is_trusted_host(&HeaderValue::from_static(ok)), "{ok}");
+        }
+        for bad in ["evil.example:4068", "localhost.evil.example", "127.0.0.1.evil.example", ""] {
+            assert!(!is_trusted_host(&HeaderValue::from_static(bad)), "{bad}");
+        }
+    }
 
     #[test]
     fn constant_time_header_matching() {

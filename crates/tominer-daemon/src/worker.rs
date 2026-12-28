@@ -1018,21 +1018,28 @@ async fn run_isolated_worker_async(
                             shadow_stream,
                             cancel_atomic,
                         );
-                        if let Ok(Some(sol)) = challenge_runner.solve_on_gpu(
+                        // An empty solution tells the broker to drop the pending challenge.
+                        let solution_hex = match challenge_runner.solve_on_gpu(
                             dev.as_ref(),
                             lane.challenge_module(),
                             active_stream,
                             &task,
                             &cancel,
                         ) {
-                            send_ipc_locked(
-                                &ipc_for_gpu,
-                                WorkerToSupervisor::ChallengeResponse {
-                                    challenge_id: sol.challenge_id,
-                                    solution_hex: format!("{:016x}{}", sol.nonce, sol.hash_hex),
-                                },
-                            );
-                        }
+                            Ok(Some(sol)) => format!("{:016x}{}", sol.nonce, sol.hash_hex),
+                            Ok(None) => String::new(),
+                            Err(err) => {
+                                tracing::warn!(pci = %pci_bus_id, error = %err, "GPU challenge solve error");
+                                String::new()
+                            }
+                        };
+                        send_ipc_locked(
+                            &ipc_for_gpu,
+                            WorkerToSupervisor::ChallengeResponse {
+                                challenge_id: cid,
+                                solution_hex,
+                            },
+                        );
                         if let Ok(mut guard) = chal_cancels_gpu.lock() {
                             guard.remove(&cid);
                         }
@@ -1669,7 +1676,7 @@ async fn run_shared_worker_core(
     let snapshot = Arc::new(ArcSwap::from_pointee(rig_snap));
 
     let (oc_plans, oc_specs) =
-        match hwmon_wiring::resolve_gpu_oc_plans(&cfg, &snapshot.load().gpus, &cwd) {
+        match hwmon_wiring::resolve_gpu_oc_plans(&cfg, &snapshot.load().gpus) {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::error!("{err}");

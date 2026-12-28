@@ -71,8 +71,9 @@ pub use oc::{
     OcApplyResult, OcApplyStatus, OcBackend, OcError,
 };
 pub use safety_loop::{
-    EmergencyShutdownTrigger, FanCommand, FanCommandReason, GpuSafetyPolicy, SafetyConfigError,
-    SafetyLoop, SafetyTickOutcome, CONTROL_TICK_SECS, DEFAULT_FAN_MAX_PCT, DEFAULT_FAN_MIN_PCT,
+    static_fan_duty, EmergencyShutdownTrigger, FanCommand, FanCommandReason, GpuSafetyPolicy,
+    SafetyConfigError, SafetyLoop, SafetyTickOutcome, CONTROL_TICK_SECS, DEFAULT_FAN_MAX_PCT,
+    DEFAULT_FAN_MIN_PCT,
     DEFAULT_TEMP_HYSTERESIS_C, FAN_DEADBAND_C, FAN_SLEW_STEP_PCT, STRICT_THERMAL_NULL_LATCH_TICKS,
 };
 pub use sampler::{

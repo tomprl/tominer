@@ -470,6 +470,8 @@ mod win_pipe {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    /// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`: a fake pipe server cannot act as us.
+    const SQOS_IDENTIFICATION_ONLY: u32 = 0x0011_0000;
     const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_PIPE_BUSY: u32 = 231;
     const ERROR_IO_PENDING: u32 = 997;
@@ -764,7 +766,7 @@ mod win_pipe {
                     0,
                     ptr::null_mut(),
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SQOS_IDENTIFICATION_ONLY,
                     ptr::null_mut(),
                 )
             };
